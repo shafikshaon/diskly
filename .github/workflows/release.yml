@@ -1,7 +1,11 @@
 # Builds dist/Diskly.dmg and publishes it as a GitHub release.
 #
-# Push a tag to release:   git tag v0.6.0 && git push origin v0.6.0
-# Or run it by hand from the Actions tab (Release → Run workflow) to only build the DMG.
+# Runs on every push to main (or by hand from the Actions tab). The release is named after the
+# version in Cargo.toml, vX.Y.Z:
+#   - no release for that version yet: creates it, with its tag on the pushed commit
+#   - a draft release for it: replaces its DMG with the new build
+#   - already published: leaves it alone and keeps the DMG only as a workflow artifact.
+#     Bump the version in Cargo.toml, tauri.conf.json and build-app.sh to release again.
 #
 # With these repository secrets the DMG is signed and notarized with the team's Developer ID,
 # the same way ./release.sh does it, and the release is published so the app offers it as an update:
@@ -15,7 +19,7 @@ name: Release
 
 on:
   push:
-    tags: ["v*"]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -42,9 +46,6 @@ jobs:
           for f in tauri.conf.json build-app.sh; do
             grep -q "$version" "$f" || { echo "::error::$f doesn't have version $version from Cargo.toml"; exit 1; }
           done
-          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
-            echo "::error::Tag $GITHUB_REF_NAME doesn't match version $version in Cargo.toml"; exit 1
-          fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: Install Rust
@@ -101,16 +102,22 @@ jobs:
           if-no-files-found: error
 
       - name: Publish the GitHub release
-        if: github.ref_type == 'tag'
+        if: github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: v${{ steps.version.outputs.version }}
         run: |
-          draft=(); [[ "$HAS_SIGNING" == true ]] || draft=(--draft)
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" dist/Diskly.dmg --clobber
-          else
-            gh release create "$GITHUB_REF_NAME" dist/Diskly.dmg --title "Diskly ${{ steps.version.outputs.version }}" --generate-notes --verify-tag "${draft[@]}"
-          fi
+          draft=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null || echo none)
+          case "$draft" in
+            none)
+              flags=(); [[ "$HAS_SIGNING" == true ]] || flags=(--draft)
+              gh release create "$TAG" dist/Diskly.dmg --target "$GITHUB_SHA" --title "Diskly ${TAG#v}" --generate-notes "${flags[@]}" ;;
+            true)
+              gh release upload "$TAG" dist/Diskly.dmg --clobber
+              echo "Updated the DMG of draft release $TAG." ;;
+            *)
+              echo "::notice::$TAG is already released. Bump the version to make a new release; this DMG is kept as a workflow artifact only." ;;
+          esac
 
       - name: Remove the signing keychain
         if: always() && env.HAS_SIGNING == 'true'
