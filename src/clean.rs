@@ -1,0 +1,381 @@
+//! What can be cleaned, how risky it is, and the guard every removal has to pass.
+use crate::scan::{FileInfo, Scan};
+use rayon::prelude::*;
+use serde::Serialize;
+use std::collections::HashMap;
+use std::fs;
+use std::io::Read;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+
+#[derive(Serialize, Clone)]
+pub struct Item {
+    pub path: String,
+    pub name: String,
+    pub group: &'static str,
+    pub size: u64,
+    /// "safe", "review" or "keep". "keep" items are shown but can't be removed.
+    pub safety: &'static str,
+    pub note: String,
+}
+
+/// Caches that macOS services depend on while running, or that hold sync state.
+const KEEP_CACHES: [&str; 9] = ["CloudKit", "com.apple.bird", "com.apple.HomeKit", "com.apple.homed", "com.apple.containermanagerd",
+    "com.apple.cache_delete", "FamilyCircle", "com.apple.nsurlsessiond", "com.apple.akd"];
+const BROWSERS: [&str; 9] = ["Google", "com.google.Chrome", "Firefox", "Mozilla", "com.apple.Safari", "BraveSoftware", "Microsoft Edge", "company.thebrowser.Browser", "Arc"];
+const DEV: [&str; 12] = ["Homebrew", "pip", "CocoaPods", "go-build", "Yarn", "org.swift.swiftpm", "node-gyp", "typescript", "JetBrains", "ms-playwright", "claude-cli-nodejs", "com.apple.dt.Xcode"];
+
+/// Returns why `path` must not be removed, or None when it may be.
+pub fn refusal(path: &Path, home: &Path, exclude: &[String]) -> Option<String> {
+    let no = |s: &str| Some(format!("{}: {s}", path.display()));
+    if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir | Component::CurDir)) {
+        return no("not a plain absolute path");
+    }
+    if fs::symlink_metadata(path).is_err() { return no("no longer exists, or can't be read") }
+    let parent = path.parent().unwrap_or(Path::new("/"));
+    if fs::canonicalize(parent).ok().as_deref() != Some(parent) && !path.starts_with(std::env::temp_dir()) {
+        return no("reached through a symbolic link");
+    }
+    for e in exclude.iter().map(Path::new) {
+        if path.starts_with(e) || e.starts_with(path) { return no("on your exclusion list") }
+    }
+    if parent == Path::new("/Applications") {
+        return if path.extension().is_some_and(|e| e == "app") { None } else { no("only apps can be removed here") };
+    }
+    if path.starts_with(std::env::temp_dir()) && path != std::env::temp_dir() { return None }
+    let Ok(rel) = path.strip_prefix(home) else { return no("outside your home folder") };
+    let parts: Vec<String> = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+    let p: Vec<&str> = parts.iter().map(String::as_str).collect();
+    match p.as_slice() {
+        [] => no("your home folder"),
+        ["Desktop" | "Documents" | "Downloads" | "Movies" | "Music" | "Pictures" | "Public" | "Applications" | "Library"] => no("a standard macOS folder"),
+        [".ssh" | ".gnupg" | ".aws" | ".kube" | ".config" | ".Trash" | ".zshrc" | ".zprofile" | ".gitconfig", ..] => no("keys or settings"),
+        ["Library", _] => no("a standard macOS folder"),
+        ["Library", "Keychains" | "Mobile Documents" | "CloudStorage" | "Mail" | "Messages" | "Photos" | "Accounts" | "Calendars", ..] => no("personal data managed by macOS"),
+        ["Library", "Application Support", "app.diskly.mac" | "AddressBook" | "com.apple.TCC" | "CallHistoryDB" | "MobileSync", rest @ ..]
+            if !(p[2] == "MobileSync" && rest.len() >= 2) => no("needed by macOS or Diskly"),
+        ["Library", "Developer" | "Containers" | "Group Containers", x] if p[1] != "Containers" || x.starts_with("com.apple.") => no("a container macOS manages"),
+        ["Library", "Caches", x, ..] if KEEP_CACHES.contains(x) => no("used by macOS services"),
+        _ if p.iter().any(|c| c.ends_with(".photoslibrary")) => no("part of a Photos library"),
+        _ => None,
+    }
+}
+
+/// Moves to the Trash with the native macOS call, and returns where it went. Nothing is erased.
+pub fn to_trash(path: &Path) -> Result<(PathBuf, u64), String> {
+    use objc2_foundation::{NSFileManager, NSURL};
+    let why = |e: String| format!("{}: {e}", path.display());
+    let ino = fs::symlink_metadata(path).map_err(|e| why(e.to_string()))?.ino();
+    let url = NSURL::from_file_path(path).ok_or_else(|| why("not a valid path".into()))?;
+    let mut out = None;
+    NSFileManager::defaultManager().trashItemAtURL_resultingItemURL_error(&url, Some(&mut out)).map_err(|e| why(e.localizedDescription().to_string()))?;
+    let place = out.and_then(|u| u.to_file_path()).ok_or_else(|| why("moved, but macOS didn't say where".into()))?;
+    Ok((place, ino))
+}
+
+/// Puts a trashed item back where it was. Never replaces anything that is there now.
+pub fn put_back(trashed: &Path, ino: u64, original: &Path) -> Result<(), String> {
+    use std::os::unix::ffi::OsStrExt;
+    let m = fs::symlink_metadata(trashed).map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { "It's no longer in the Trash.".to_string() }
+        else { "Diskly needs Full Disk Access to do this. You can also use Put Back in Finder.".to_string() })?;
+    if m.ino() != ino { return Err("The item in the Trash isn't the one Diskly moved.".into()) }
+    if let Some(p) = original.parent() { fs::create_dir_all(p).map_err(|e| e.to_string())? }
+    let c = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes()).map_err(|e| e.to_string());
+    let (from, to) = (c(trashed)?, c(original)?);
+    // SAFETY: both are valid C strings for the length of the call. RENAME_EXCL makes it fail if the target exists.
+    if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) } == 0 { return Ok(()) }
+    let e = std::io::Error::last_os_error();
+    Err(match e.raw_os_error() {
+        Some(libc::EEXIST) => "Something with the same name is there now, so nothing was moved.".into(),
+        Some(libc::EPERM | libc::EACCES) => "Diskly needs Full Disk Access to do this. You can also use Put Back in Finder.".into(),
+        _ => e.to_string(),
+    })
+}
+
+fn subfolders(p: &Path) -> Vec<(PathBuf, String)> {
+    fs::read_dir(p).map(|d| d.flatten().map(|e| (e.path(), e.file_name().to_string_lossy().into_owned())).collect()).unwrap_or_default()
+}
+
+/// Cache folders, whose sizes are recorded at every scan.
+pub fn is_cache(i: &Item) -> bool { matches!(i.group, "App caches" | "Browser caches" | "Developer" | "System caches" | "Logs") }
+
+/// `system` adds folders outside `home`; tests leave it off so they never look at the real disk.
+pub fn items(scan: &Scan, home: &Path, fda: bool, exclude: &[String], system: bool) -> Vec<Item> {
+    let mut out: Vec<Item> = Vec::new();
+    let mut add = |path: PathBuf, name: String, group, safety, note: &str| {
+        let size = scan.size_of(&path);
+        if size < 500_000 { return }
+        let blocked = if safety == "keep" { None } else { refusal(&path, home, exclude) };
+        let (safety, note) = match blocked { Some(r) => ("keep", r.rsplit(": ").next().unwrap_or("").to_string()), None => (safety, note.to_string()) };
+        out.push(Item { path: path.to_string_lossy().into_owned(), name, group, size, safety, note });
+    };
+    let lib = home.join("Library");
+    for (p, n) in subfolders(&lib.join("Caches")) {
+        let has = |l: &[&str]| l.iter().any(|b| n == *b);
+        if has(&KEEP_CACHES) { add(p, n, "App caches", "keep", "Used by macOS services while they run.") }
+        else if has(&BROWSERS) { add(p, n, "Browser caches", "safe", "Saved copies of web pages. Sites load a little slower once. Quit the browser first.") }
+        else if n == "JetBrains" || n == "ms-playwright" { add(p, n, "Developer", "review", "Indexes or browsers that have to be rebuilt or downloaded again.") }
+        else if has(&DEV) { add(p, n, "Developer", "safe", "Downloaded packages or build output. Fetched again when needed.") }
+        else if n.starts_with("com.apple.") { add(p, n, "App caches", "review", "A cache kept by macOS. It is rebuilt, but there is rarely a reason to clear it.") }
+        else { add(p, n, "App caches", "safe", "Temporary data the app rebuilds. Quit the app first.") }
+    }
+    for (p, n) in subfolders(&lib.join("Application Support")) {
+        for c in ["Cache", "Code Cache", "GPUCache", "CachedData", "CachedExtensionVSIXs"] {
+            add(p.join(c), format!("{n} – {c}"), "App caches", "safe", "Temporary data the app rebuilds. Quit the app first.")
+        }
+    }
+    if fda {
+        for (p, n) in subfolders(&lib.join("Containers")) {
+            add(p.join("Data/Library/Caches"), n, "App caches", "review", "Cache of a sandboxed app. Quit the app first.")
+        }
+    }
+    if system { for (p, n) in subfolders(Path::new("/Library/Caches")) { add(p, n, "System caches", "keep", "Shared by all users. Diskly shows it but leaves it alone.") } }
+    for (p, n) in subfolders(&lib.join("Logs")) { add(p, n, "Logs", "safe", "Old activity records. Only useful when troubleshooting.") }
+    for (p, n) in subfolders(&home.join(".cache")) { add(p, n, "Developer", "review", "Tool cache. It may include large downloads, such as AI models.") }
+    for (rel, name, safety, note) in [
+        (".npm/_cacache", "npm cache", "safe", "Downloaded packages. Fetched again when needed."),
+        (".gradle/caches", "Gradle cache", "safe", "Downloaded packages. The next build is slower."),
+        (".cargo/registry", "Cargo registry", "safe", "Downloaded Rust packages. Fetched again when needed."),
+        (".m2/repository", "Maven repository", "review", "Can contain packages you installed locally, which are not downloadable."),
+        ("Library/pnpm/store", "pnpm store", "review", "Shared by your projects' node_modules."),
+        ("go/pkg/mod", "Go modules", "review", "Downloaded modules. Fetched again when needed."),
+        ("Library/Developer/Xcode/DerivedData", "Xcode DerivedData", "safe", "Build output. The next build is slower."),
+        ("Library/Developer/Xcode/iOS DeviceSupport", "Xcode device support", "review", "Copied again when you connect a device."),
+        ("Library/Developer/Xcode/Archives", "Xcode archives", "review", "Needed to read crash reports of apps you shipped."),
+        ("Library/Developer/CoreSimulator/Caches", "Simulator caches", "safe", "Rebuilt by the simulator."),
+    ] { add(home.join(rel), name.into(), "Developer", safety, note) }
+    for a in &scan.artifacts {
+        let parent = Path::new(&a.path).parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        add(a.path.clone().into(), format!("{parent} – {}", a.kind), "Project files", "review", "Can be recreated by installing or building the project again.")
+    }
+    let now = chrono::Local::now().timestamp();
+    if system { for (p, n) in subfolders(&std::env::temp_dir()) {
+        let old = fs::symlink_metadata(&p).map(|m| now - m.mtime() > 3 * 86400).unwrap_or(false);
+        if old { add(p, n, "Temporary files", "review", "Untouched for three days. An app that is still open may need it.") }
+    } }
+    for f in scan.files.iter().filter(|f| f.kind == "installer") {
+        let n = Path::new(&f.path).file_name().unwrap().to_string_lossy().into_owned();
+        add(f.path.clone().into(), n, "Installers", "review", "Not needed once the app is installed, but check that you can download it again.")
+    }
+    for (p, n) in subfolders(&lib.join("Application Support/MobileSync/Backup")) {
+        add(p, format!("iPhone or iPad backup {}", n.chars().take(8).collect::<String>()), "Device backups", "review", "This may be your only backup of that device.")
+    }
+    out.sort_by(|a, b| b.size.cmp(&a.size));
+    out
+}
+
+// ---- Duplicates and similar photos ----
+
+#[derive(Serialize, Clone)]
+pub struct Group { pub files: Vec<FileInfo>, pub waste: u64 }
+
+fn digest(path: &str, limit: Option<u64>) -> Option<blake3::Hash> {
+    let f = fs::File::open(path).ok()?;
+    let mut h = blake3::Hasher::new();
+    let mut r = f.take(limit.unwrap_or(u64::MAX));
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        match r.read(&mut buf) { Ok(0) => break, Ok(n) => { h.update(&buf[..n]); } Err(_) => return None }
+    }
+    Some(h.finalize())
+}
+
+fn regroup<K: std::hash::Hash + Eq + Send>(groups: Vec<Vec<FileInfo>>, key: impl Fn(&FileInfo) -> Option<K> + Sync) -> Vec<Vec<FileInfo>> {
+    groups.into_par_iter().flat_map_iter(|g| {
+        let mut m: HashMap<K, Vec<FileInfo>> = HashMap::new();
+        for f in g { if let Some(k) = key(&f) { m.entry(k).or_default().push(f) } }
+        m.into_values().filter(|v| v.len() > 1).collect::<Vec<_>>()
+    }).collect()
+}
+
+fn grouped(mut groups: Vec<Vec<FileInfo>>) -> Vec<Group> {
+    for g in &mut groups { g.sort_by(|a, b| a.modified.cmp(&b.modified).then(a.path.cmp(&b.path))) }
+    let mut out: Vec<Group> = groups.into_iter().map(|files| {
+        let total: u64 = files.iter().map(|f| f.size).sum();
+        Group { waste: total - files.iter().map(|f| f.size).max().unwrap_or(0), files }
+    }).collect();
+    out.sort_by(|a, b| b.waste.cmp(&a.waste));
+    out.truncate(300);
+    out
+}
+
+/// Byte-identical personal files of 1 MB or more.
+pub fn duplicates(scan: &Scan) -> Vec<Group> {
+    let files: Vec<FileInfo> = scan.files.iter().filter(|f| f.kind != "managed").cloned().collect();
+    let g = regroup(vec![files], |f| fs::metadata(&f.path).ok().map(|m| m.len()));
+    let g = regroup(g, |f| digest(&f.path, Some(64 * 1024)));
+    grouped(regroup(g, |f| digest(&f.path, None)))
+}
+
+/// Pictures that look alike, such as resized copies or burst shots.
+pub fn similar_photos(scan: &Scan) -> Vec<Group> {
+    let mut photos: Vec<(FileInfo, (u64, f64))> = scan.photos.par_iter()
+        .filter_map(|f| crate::photo::hash(Path::new(&f.path)).map(|h| (f.clone(), h))).collect();
+    photos.sort_by(|a, b| b.0.size.cmp(&a.0.size));
+    let mut used = vec![false; photos.len()];
+    let mut groups = Vec::new();
+    for i in 0..photos.len() {
+        if used[i] { continue }
+        let (h, r) = photos[i].1;
+        let mut g = vec![photos[i].0.clone()];
+        for j in i + 1..photos.len() {
+            let (h2, r2) = photos[j].1;
+            if !used[j] && (h ^ h2).count_ones() <= 5 && (r / r2 - 1.0).abs() < 0.05 { used[j] = true; g.push(photos[j].0.clone()) }
+        }
+        if g.len() > 1 { groups.push(g) }
+    }
+    grouped(groups)
+}
+
+/// Refuses a selection that would remove every copy in a group.
+pub fn removes_all_copies(groups: &[Vec<String>], selected: &[String]) -> bool {
+    groups.iter().any(|g| {
+        let here: Vec<_> = g.iter().filter(|p| Path::new(p).exists()).collect();
+        here.iter().any(|p| selected.contains(p)) && here.iter().all(|p| selected.contains(p))
+    })
+}
+
+// ---- Apps ----
+
+#[derive(Serialize)]
+pub struct AppInfo { pub name: String, pub id: String, pub path: String, pub size: u64, pub version: String, pub used: i64 }
+
+pub fn apps(scan: &Scan, home: &Path) -> Vec<AppInfo> {
+    let mut out: Vec<AppInfo> = [PathBuf::from("/Applications"), home.join("Applications")].iter().flat_map(|d| subfolders(d))
+        .filter(|(_, n)| n.ends_with(".app")).filter_map(|(p, n)| {
+            let info = plist::Value::from_file(p.join("Contents/Info.plist")).ok()?;
+            let s = |k: &str| info.as_dictionary().and_then(|d| d.get(k)).and_then(|v| v.as_string()).unwrap_or("").to_string();
+            let id = s("CFBundleIdentifier");
+            if id.is_empty() || id.starts_with("com.apple.") || id == "app.diskly.mac" { return None }
+            let used = fs::metadata(p.join("Contents/Info.plist")).map(|m| m.atime()).unwrap_or(0);
+            Some(AppInfo { name: n.trim_end_matches(".app").into(), id, size: scan.size_of(&p), path: p.to_string_lossy().into_owned(), version: s("CFBundleShortVersionString"), used })
+        }).collect();
+    out.sort_by(|a, b| b.size.cmp(&a.size));
+    out
+}
+
+/// The app's own icon as a small PNG, converted by the system's `sips`.
+pub fn app_icon(app: &Path) -> Option<Vec<u8>> {
+    let info = plist::Value::from_file(app.join("Contents/Info.plist")).ok()?;
+    let name = info.as_dictionary()?.get("CFBundleIconFile")?.as_string()?.to_string();
+    let res = fs::canonicalize(app.join("Contents/Resources")).ok()?;
+    let icon = fs::canonicalize(res.join(if name.ends_with(".icns") { name } else { name + ".icns" })).ok()?;
+    if !icon.starts_with(&res) { return None }
+    let out = std::env::temp_dir().join(format!("diskly-icon-{}.png", blake3::hash(app.to_string_lossy().as_bytes()).to_hex()));
+    let ok = Command::new("/usr/bin/sips").args(["-s", "format", "png", "-Z", "72"]).arg(&icon).arg("--out").arg(&out).output().ok()?.status.success();
+    let png = fs::read(&out).ok();
+    let _ = fs::remove_file(&out);
+    png.filter(|_| ok)
+}
+
+/// Files an app left elsewhere. Exact bundle-identifier matches are certain; name matches need a look.
+pub fn leftovers(scan: &Scan, home: &Path, app: &str, id: &str, exclude: &[String]) -> Vec<Item> {
+    let lib = home.join("Library");
+    let name = Path::new(app).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut found: Vec<(PathBuf, bool)> = Vec::new();
+    for d in ["Application Support", "Caches", "Preferences", "Containers", "Logs", "Saved Application State", "HTTPStorages", "WebKit", "LaunchAgents", "Application Scripts"] {
+        for suffix in ["", ".plist", ".savedState", ".binarycookies"] { found.push((lib.join(d).join(format!("{id}{suffix}")), true)) }
+    }
+    for d in ["Application Support", "Caches", "Logs"] { found.push((lib.join(d).join(&name), false)) }
+    found.into_iter().filter(|(p, _)| !id.is_empty() && !name.is_empty() && refusal(p, home, exclude).is_none()).map(|(p, exact)| Item {
+        size: scan.size_of(&p), name: p.strip_prefix(&lib).unwrap_or(&p).to_string_lossy().into_owned(), path: p.to_string_lossy().into_owned(),
+        group: "Leftovers", safety: if exact { "safe" } else { "review" },
+        note: if exact { "Matches the app's identifier." } else { "Matches by name only. Check it before removing." }.into(),
+    }).collect()
+}
+
+pub fn is_running(app: &Path) -> bool {
+    let want = format!("{}/Contents/", app.display());
+    Command::new("/bin/ps").args(["-axo", "comm="]).output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).lines().any(|l| l.starts_with(&want))).unwrap_or(false)
+}
+
+// ---- Tools that clean up after themselves ----
+
+#[derive(Serialize)]
+pub struct Tool { pub id: &'static str, pub name: &'static str, pub detail: String, pub note: &'static str, pub ready: bool }
+
+fn output(cmd: &str, args: &[&str]) -> Result<String, String> {
+    let o = Command::new(cmd).args(args).env("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin").output().map_err(|e| e.to_string())?;
+    let text = |b: &[u8]| String::from_utf8_lossy(b).trim().to_string();
+    if o.status.success() { Ok(text(&o.stdout)) } else { Err(text(&o.stderr)) }
+}
+fn docker() -> Option<&'static str> {
+    ["/opt/homebrew/bin/docker", "/usr/local/bin/docker"].into_iter().find(|p| Path::new(p).exists())
+}
+fn local_snapshots() -> Vec<String> {
+    output("/usr/bin/tmutil", &["listlocalsnapshotdates", "/"]).unwrap_or_default().lines()
+        .filter(|l| l.starts_with("20")).map(String::from).collect()
+}
+
+pub fn tools() -> Vec<Tool> {
+    let mut out = Vec::new();
+    let snaps = local_snapshots();
+    out.push(Tool { id: "snapshots", name: "Time Machine local snapshots", ready: !snaps.is_empty(),
+        detail: if snaps.is_empty() { "None on this Mac".into() } else { format!("{} snapshots, newest {}", snaps.len(), snaps.last().unwrap()) },
+        note: "Deletes the snapshots on this Mac for good. Backups on your Time Machine disk stay. macOS also removes these by itself when space runs low." });
+    if let Some(d) = docker() {
+        let df = output(d, &["system", "df", "--format", "{{.Type}}: {{.Size}}, {{.Reclaimable}} reclaimable"]);
+        let detail = df.clone().map(|s| s.replace('\n', " · ")).unwrap_or_else(|_| "Docker isn't running".into());
+        out.push(Tool { id: "docker-cache", name: "Docker build cache", ready: df.is_ok(), detail: detail.clone(), note: "Deletes unused build cache for good. Images, containers and volumes stay." });
+        out.push(Tool { id: "docker-images", name: "Docker unused images", ready: df.is_ok(), detail, note: "Deletes images no container uses, for good. Images you built yourself must be built again. Volumes stay." });
+    }
+    if output("/usr/bin/xcrun", &["--find", "simctl"]).is_ok() {
+        out.push(Tool { id: "simulators", name: "Unavailable iOS simulators", ready: true, detail: "Simulators whose iOS version is no longer installed".into(), note: "Deletes those simulators and their data for good." });
+    }
+    out
+}
+
+#[derive(Serialize, Debug, PartialEq)]
+pub struct Volume { pub name: String, pub size: String, pub used: bool }
+
+/// Docker volumes are only shown: they often hold databases.
+pub fn docker_volumes() -> Result<Vec<Volume>, String> {
+    let Some(d) = docker() else { return Ok(vec![]) };
+    parse_volumes(&output(d, &["system", "df", "-v", "--format", "{{json .}}"]).map_err(|_| "Docker isn't running".to_string())?)
+}
+pub fn parse_volumes(json: &str) -> Result<Vec<Volume>, String> {
+    let v: serde_json::Value = serde_json::from_str(json).map_err(|e| format!("Docker's answer wasn't understood: {e}"))?;
+    Ok(v["Volumes"].as_array().map(|l| l.iter().map(|x| Volume {
+        name: x["Name"].as_str().unwrap_or("").into(), size: x["Size"].as_str().unwrap_or("Unknown").into(),
+        used: x["Links"].as_str().map(|n| n != "0").or_else(|| x["Links"].as_i64().map(|n| n > 0)).unwrap_or(true),
+    }).collect()).unwrap_or_default())
+}
+
+pub fn run_tool(id: &str) -> Result<String, String> {
+    match id {
+        "snapshots" => {
+            let snaps = local_snapshots();
+            for s in &snaps { output("/usr/bin/tmutil", &["deletelocalsnapshots", s])?; }
+            Ok(format!("Deleted {} local snapshots", snaps.len()))
+        }
+        "docker-cache" => output(docker().ok_or("Docker not found")?, &["builder", "prune", "-f"]).map(last_line),
+        "docker-images" => output(docker().ok_or("Docker not found")?, &["image", "prune", "-a", "-f"]).map(last_line),
+        "simulators" => output("/usr/bin/xcrun", &["simctl", "delete", "unavailable"]).map(|_| "Deleted unavailable simulators".into()),
+        _ => Err("Unknown tool".into()),
+    }
+}
+fn last_line(s: String) -> String { s.lines().last().unwrap_or("Done").to_string() }
+
+fn disk_size(p: &Path) -> u64 {
+    let Ok(m) = fs::symlink_metadata(p) else { return 0 };
+    m.blocks() * 512 + if m.is_dir() { subfolders(p).iter().map(|(c, _)| disk_size(c)).sum() } else { 0 }
+}
+pub fn trash_size(home: &Path) -> Option<u64> {
+    let t = home.join(".Trash");
+    fs::read_dir(&t).ok()?;
+    Some(subfolders(&t).iter().map(|(p, _)| disk_size(p)).sum())
+}
+/// Erases the Trash. Symbolic links are removed, never followed.
+pub fn empty_trash(home: &Path) -> Result<(u64, usize), String> {
+    let t = home.join(".Trash");
+    fs::read_dir(&t).map_err(|_| "Diskly needs Full Disk Access to empty the Trash. You can also empty it in Finder.".to_string())?;
+    let (mut freed, mut failed) = (0, 0);
+    for (p, _) in subfolders(&t) {
+        let size = disk_size(&p);
+        let dir = fs::symlink_metadata(&p).map(|m| m.is_dir()).unwrap_or(false);
+        if if dir { fs::remove_dir_all(&p) } else { fs::remove_file(&p) }.is_ok() { freed += size } else { failed += 1 }
+    }
+    Ok((freed, failed))
+}

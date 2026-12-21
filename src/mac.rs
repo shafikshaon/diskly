@@ -1,0 +1,83 @@
+//! Native macOS pieces: notifications under Diskly's own name, and the folder picker.
+use block2::{DynBlock, RcBlock};
+use objc2::rc::Retained;
+use objc2::runtime::{Bool, NSObject, NSObjectProtocol, ProtocolObject};
+use objc2::{define_class, msg_send, AnyThread, MainThreadMarker};
+use objc2_app_kit::{NSModalResponseOK, NSOpenPanel};
+use objc2_foundation::{NSError, NSString};
+use objc2_user_notifications::*;
+use std::sync::mpsc::channel;
+use std::time::Duration;
+
+define_class!(
+    // SAFETY: NSObject has no subclassing rules, and the class has no state.
+    #[unsafe(super(NSObject))]
+    #[name = "DisklyNotifier"]
+    struct Notifier;
+
+    unsafe impl NSObjectProtocol for Notifier {}
+
+    unsafe impl UNUserNotificationCenterDelegate for Notifier {
+        /// Shows notifications even while Diskly is the front app.
+        #[unsafe(method(userNotificationCenter:willPresentNotification:withCompletionHandler:))]
+        fn will_present(&self, _: &UNUserNotificationCenter, _: &UNNotification, done: &DynBlock<dyn Fn(UNNotificationPresentationOptions)>) {
+            done.call((UNNotificationPresentationOptions::Banner | UNNotificationPresentationOptions::List,));
+        }
+    }
+);
+
+/// macOS only allows notifications from a packaged app, and stops the program otherwise.
+fn center() -> Option<Retained<UNUserNotificationCenter>> {
+    crate::bundle().map(|_| UNUserNotificationCenter::currentNotificationCenter())
+}
+
+pub fn setup_notifications() {
+    let Some(c) = center() else { return };
+    // SAFETY: plain NSObject init.
+    let d: Retained<Notifier> = unsafe { msg_send![Notifier::alloc(), init] };
+    c.setDelegate(Some(ProtocolObject::from_ref(&*d)));
+    std::mem::forget(d); // the center keeps only a weak reference
+}
+
+/// Asks for permission the first time, then shows the notification. Call from a background thread.
+pub fn notify(title: &str, body: &str) -> Result<(), String> {
+    let c = center().ok_or("Notifications need the packaged Diskly.app.")?;
+    let (tx, rx) = channel();
+    let asked = RcBlock::new(move |ok: Bool, e: *mut NSError| {
+        // SAFETY: macOS passes a valid error or null.
+        let _ = tx.send((ok.as_bool(), unsafe { e.as_ref() }.map(|e| e.localizedDescription().to_string())));
+    });
+    c.requestAuthorizationWithOptions_completionHandler(UNAuthorizationOptions::Alert, &asked);
+    match rx.recv_timeout(Duration::from_secs(120)) {
+        Ok((true, _)) => {}
+        Ok((false, e)) => return Err(e.unwrap_or_else(|| "Notifications are off for Diskly. Turn them on in System Settings › Notifications.".into())),
+        Err(_) => return Err("macOS is still waiting for you to allow notifications.".into()),
+    }
+    let content = UNMutableNotificationContent::new();
+    content.setTitle(&NSString::from_str(title));
+    content.setBody(&NSString::from_str(body));
+    let id = NSString::from_str(&format!("diskly-{}", crate::now()));
+    let request = UNNotificationRequest::requestWithIdentifier_content_trigger(&id, &content, None);
+    let (tx, rx) = channel();
+    let added = RcBlock::new(move |e: *mut NSError| {
+        // SAFETY: as above.
+        let _ = tx.send(unsafe { e.as_ref() }.map(|e| e.localizedDescription().to_string()));
+    });
+    c.addNotificationRequest_withCompletionHandler(&request, Some(&added));
+    match rx.recv_timeout(Duration::from_secs(10)) { Ok(Some(e)) => Err(e), _ => Ok(()) }
+}
+
+pub fn pick_folder(app: &tauri::AppHandle) -> Result<Option<String>, String> {
+    let (tx, rx) = channel();
+    app.run_on_main_thread(move || {
+        let Some(mtm) = MainThreadMarker::new() else { return };
+        let p = NSOpenPanel::openPanel(mtm);
+        p.setCanChooseDirectories(true);
+        p.setCanChooseFiles(false);
+        p.setPrompt(Some(&NSString::from_str("Protect")));
+        p.setMessage(Some(&NSString::from_str("Choose a folder Diskly should never clean.")));
+        let path = if p.runModal() == NSModalResponseOK { p.URL().and_then(|u| u.to_file_path()) } else { None };
+        let _ = tx.send(path.map(|p| p.to_string_lossy().into_owned()));
+    }).map_err(|e| e.to_string())?;
+    rx.recv().map_err(|e| e.to_string())
+}

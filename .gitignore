@@ -1,0 +1,14 @@
+# Build output
+/target/
+/dist/
+/gen/schemas/
+
+# macOS
+.DS_Store
+
+# Signing and secrets
+*.p12
+*.cer
+*.certSigningRequest
+*.env
+.env*
