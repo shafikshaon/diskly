@@ -3,8 +3,9 @@
 # Runs on every push to main (or by hand from the Actions tab). The release is named after the
 # version in Cargo.toml, vX.Y.Z:
 #   - no release for that version yet: creates it, with its tag on the pushed commit
-#   - a draft release for it: replaces its DMG with the new build
-#   - already published: leaves it alone and keeps the DMG only as a workflow artifact.
+#   - a pre-release (or draft) for it: replaces its DMG with the new build, and makes it a full
+#     release once the build is signed
+#   - already a full release: leaves it alone and keeps the DMG only as a workflow artifact.
 #     Bump the version in Cargo.toml, tauri.conf.json and build-app.sh to release again.
 #
 # With these repository secrets the DMG is signed and notarized with the team's Developer ID,
@@ -13,8 +14,8 @@
 #   MACOS_CERT_PASSWORD  the password of that .p12
 #   APPLE_ID             the Apple ID email used for notarization
 #   APPLE_APP_PASSWORD   an app-specific password for that Apple ID (appleid.apple.com)
-# Without them the DMG is signed only ad hoc, and the release is left as a draft: the app
-# installs updates only when they carry the Developer ID signature.
+# Without them the DMG is signed only ad hoc and the release is a pre-release: anyone can download
+# it, but the app doesn't offer it as an update, since it installs only Developer ID–signed ones.
 name: Release
 
 on:
@@ -101,7 +102,7 @@ jobs:
       - name: Build the DMG (ad hoc signature)
         if: env.HAS_SIGNING != 'true'
         run: |
-          echo "::warning::No signing secrets: the DMG is signed ad hoc and the release will be a draft."
+          echo "::warning::No signing secrets: the DMG is signed ad hoc and the release will be a pre-release."
           ./build-app.sh && ./build-dmg.sh
 
       - name: Upload the DMG as a workflow artifact
@@ -117,16 +118,24 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: v${{ steps.version.outputs.version }}
         run: |
-          draft=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null || echo none)
-          case "$draft" in
+          state=$(gh release view "$TAG" --json isDraft,isPrerelease --jq 'if .isDraft or .isPrerelease then "pre" else "full" end' 2>/dev/null || echo none)
+          case "$state" in
             none)
-              flags=(); [[ "$HAS_SIGNING" == true ]] || flags=(--draft)
+              flags=(); [[ "$HAS_SIGNING" == true ]] || flags=(--prerelease)
               # Tag the built commit with git: the releases API may not take a SHA-256 commit ID.
               git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null || { git tag "$TAG" "$GITHUB_SHA" && git push -q origin "refs/tags/$TAG"; }
               gh release create "$TAG" dist/Diskly.dmg --verify-tag --title "Diskly ${TAG#v}" --generate-notes "${flags[@]}" ;;
-            true)
+            pre)
+              # Move the tag to the commit this DMG was built from.
+              git tag -f "$TAG" "$GITHUB_SHA" && git push -qf origin "refs/tags/$TAG"
               gh release upload "$TAG" dist/Diskly.dmg --clobber
-              echo "Updated the DMG of draft release $TAG." ;;
+              if [[ "$HAS_SIGNING" == true ]]; then
+                gh release edit "$TAG" --draft=false --prerelease=false --latest
+                echo "Published $TAG with the signed DMG."
+              else
+                gh release edit "$TAG" --draft=false --prerelease
+                echo "Updated the DMG of pre-release $TAG."
+              fi ;;
             *)
               echo "::notice::$TAG is already released. Bump the version to make a new release; this DMG is kept as a workflow artifact only." ;;
           esac
