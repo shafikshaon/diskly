@@ -60,7 +60,7 @@ function grid(rows, cols, o = {}) {
     const l = q ? rows.filter(x => o.text(x).toLowerCase().includes(q)) : rows.slice();
     if (by >= 0) l.sort((a, b) => { const x = cols[by].v(a), y = cols[by].v(b); return (typeof x === 'string' ? x.localeCompare(y) : x - y) * dir; });
     body.replaceChildren(l.length ? h('table', {}, h('thead', {}, h('tr', {}, cols.map((c, i) => h('th', { class: c.num && 'num', 'aria-sort': i === by && (dir > 0 ? 'ascending' : 'descending') },
-      c.v ? h('button', { class: 'sort', onclick: () => { dir = i === by ? -dir : c.num ? -1 : 1; by = i; draw(); } }, c.t, i === by ? (dir > 0 ? ' ↑' : ' ↓') : '') : c.t || '')))), h('tbody', {}, l.slice(0, shown).map(x => h('tr', {}, cols.map(c => c.cell(x))))))
+      c.v ? h('button', { class: 'sort', onclick: () => { dir = i === by ? -dir : c.num ? -1 : 1; by = i; draw(); } }, c.t, i === by ? (dir > 0 ? ' ↑' : ' ↓') : '') : c.t || '')))), h('tbody', {}, l.slice(0, shown).map(x => h('tr', { 'data-ql': o.look ? o.look(x) : x.path }, cols.map(c => c.cell(x))))))
       : h('p', { class: 'muted' }, q ? 'Nothing matches your search.' : o.empty || 'Nothing here.'), l.length > shown ? h('button', { onclick: () => { shown += 500; draw(); } }, `Show more (${count(l.length - shown)} left)`) : '');
     return l.length;
   };
@@ -85,6 +85,10 @@ const ICONS = {
   'SSD health': 'M2 10h3.5l2-5 4 10 2-5H18',
   'Cleanup history': 'M10 2.5a7.5 7.5 0 1 1-7 4.800 M2.5 3v4.5H7 M10 6v4.5l3 1.5',
   Settings: 'M3 6h8 M15 6h2 M3 14h2 M9 14h8 M13 4v4 M7 12v4',
+  'Old projects': 'M7 6l-4 4 4 4 M13 6l4 4-4 4 M11.5 3.5l-3 13',
+  'iCloud Drive': 'M6 15.5h8.5a3.5 3.5 0 0 0 .4-7 5 5 0 0 0-9.6 1.3A3 3 0 0 0 6 15.5z',
+  'Backups & mail': 'M6.5 2.5h7a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-7a1 1 0 0 1-1-1v-13a1 1 0 0 1 1-1z M9 15h2',
+  Drives: 'M3 11.5h14v4a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z M3 11.5l2.5-7h9l2.5 7 M13.5 14h1',
 };
 const icon = (name, px = 18) => h('svg', { viewBox: '0 0 20 20', style: `width:${px}px;height:${px}px;flex:none`, fill: 'none', stroke: 'currentColor', 'stroke-width': 1.5, 'stroke-linejoin': 'round', 'stroke-linecap': 'round', 'aria-hidden': 'true' }, h('path', { d: ICONS[name] }));
 const empty = (name, title, text, ...more) => h('div', { class: 'card empty' }, icon(name, 40), h('h2', {}, title), h('p', { class: 'muted' }, text), ...more);
@@ -100,14 +104,41 @@ function box(path, bytes, disabled) {
 function drawBar() {
   const total = [...picked.values()].reduce((a, b) => a + b, 0);
   $('bar').hidden = !picked.size;
+  const cloud = page === 'iCloud Drive';
   $('bar').replaceChildren(h('b', {}, `${count(picked.size)} selected, ${size(total)}`), h('span', { class: 'grow', style: 'flex:1' }),
     h('button', { onclick: () => { picked.clear(); document.querySelectorAll('input[data-path]').forEach(i => i.checked = false); drawBar(); } }, 'Clear selection'),
-    h('button', { class: 'primary', onclick: trashPicked }, 'Move to Trash…'));
+    !cloud && h('button', { onclick: moveToDrive }, 'Move to drive…'),
+    cloud ? h('button', { class: 'primary', onclick: evictPicked }, 'Remove downloads…') : h('button', { class: 'primary', onclick: trashPicked }, 'Move to Trash…'));
 }
+const report = (r, done) => toast(done + (r.failed.length ? `\nNot done: ${r.failed.slice(0, 4).join('\n')}${r.failed.length > 4 ? `\nand ${r.failed.length - 4} more` : ''}` : ''));
+const listOf = list => [h('ul', {}, list.slice(0, 200).map(([p, s]) => h('li', {}, `${short(p)} (${size(s)})`))), list.length > 200 && h('p', {}, `and ${count(list.length - 200)} more`)];
+async function moveToDrive() {
+  const list = [...picked];
+  try {
+    const dest = await call('pick_destination'); if (!dest) return;
+    if (!await ask(`Move ${count(list.length)} ${list.length === 1 ? 'item' : 'items'} to another drive?`, [h('p', {}, `Diskly copies them to ${dest}, compares every file with the original, and only then moves the originals to the Trash. Empty the Trash to free the space.`), ...listOf(list)], 'Copy and move')) return;
+    toast('Copying and checking. This can take a while for large items…');
+    const r = await call('move_to_drive', { paths: list.map(x => x[0]), dest });
+    report(r, `Moved ${count(r.moved.length)} to ${dest} (${size(r.size)}). The originals are in the Trash.`);
+    picked.clear(); drawBar(); go(page);
+  } catch (e) { toast(String(e)); }
+}
+async function evictPicked() {
+  const list = [...picked];
+  if (!await ask(`Remove ${count(list.length)} ${list.length === 1 ? 'download' : 'downloads'}?`, [h('p', {}, 'The files stay in iCloud Drive and on your other devices. They download again when you open them, so you need internet access to use them.'), ...listOf(list)], 'Remove downloads')) return;
+  try { const r = await call('evict', { paths: list.map(x => x[0]) }); report(r, `Freed ${size(r.size)} from ${count(r.done)} files. They’re still in iCloud Drive.`); picked.clear(); drawBar(); go(page); } catch (e) { toast(String(e)); }
+}
+// ---- Export ----
+const csv = rows => rows.map(r => r.map(v => { let s = String(v ?? ''); if (typeof v !== 'number' && /^[=+\-@\t\r]/.test(s)) s = "'" + s; return '"' + s.replace(/"/g, '""') + '"'; }).join(',')).join('\r\n') + '\r\n';
+async function exportCsv(name, rows) {
+  try { const p = await call('save_file', { name: `${name} ${new Date().toLocaleDateString('sv')}.csv`, text: csv(rows) }); if (p) toast('Saved ' + short(p)); } catch (e) { toast(String(e)); }
+}
+const exportButton = (name, rows) => h('button', { onclick: () => exportCsv(name, rows()) }, 'Export CSV…');
+const iso = ts => ts ? new Date(ts * 1000).toISOString().slice(0, 19).replace('T', ' ') : '';
 async function trashPicked() {
   const list = [...picked];
   const ok = await ask(`Move ${count(list.length)} ${list.length === 1 ? 'item' : 'items'} to the Trash?`,
-    [h('p', {}, 'You can put them back from the Trash. Space is freed only when the Trash is emptied.'), h('ul', {}, list.slice(0, 200).map(([p, s]) => h('li', {}, `${short(p)} (${size(s)})`))), list.length > 200 && h('p', {}, `and ${count(list.length - 200)} more`)], 'Move to Trash');
+    [h('p', {}, 'You can put them back from the Trash. Space is freed only when the Trash is emptied.'), ...listOf(list)], 'Move to Trash');
   if (!ok) return;
   try {
     const r = await call('move_to_trash', { paths: list.map(x => x[0]) });
@@ -207,7 +238,7 @@ async function preview(f) {
 function photoGroup(g) {
   const big = Math.max(...g.files.map(f => f.size));
   return card(h('div', { class: 'photos' }, g.files.map(f => { const t = h('button', { class: 'thumb', 'data-photo': f.path, 'aria-label': 'Preview ' + f.path, onclick: () => preview(f) }, h('i', { class: 'spin' })); lazy.observe(t);
-    return h('figure', {}, t, h('figcaption', {}, h('label', {}, box(f.path, f.size), h('span', { class: 'ell', tip: f.path }, f.path.split('/').pop())), h('div', { class: 'muted' }, `${size(f.size)} · ${date(f.modified)}`), f.size === big && h('span', { class: 'tag' }, 'Largest file'))); })));
+    return h('figure', { 'data-ql': f.path }, t, h('figcaption', {}, h('label', {}, box(f.path, f.size), h('span', { class: 'ell', tip: f.path }, f.path.split('/').pop())), h('div', { class: 'muted' }, `${size(f.size)} · ${date(f.modified)}`), f.size === big && h('span', { class: 'tag' }, 'Largest file'))); })));
 }
 
 // ---- Pages ----
@@ -223,11 +254,11 @@ const pages = {
       h('p', { class: 'muted' }, 'macOS may ask for access to your Desktop, Documents and Downloads. Nothing leaves your Mac.'));
     const known = snap.cats.reduce((a, b) => a + b, 0), parts = snap.cats.map((v, i) => [o.cat_names[i], v, `var(--s${i + 1})`]);
     parts.push(['macOS and not readable', Math.max(0, used - known), 'var(--rest)']);
-    const out = [...head('Overview', `Last scan ${time(snap.ts)}`)];
+    const out = [h('div', { class: 'row' }, h('h1', { class: 'grow' }, 'Overview'), h('button', { onclick: () => call('print_page').catch(e => toast(String(e))) }, 'Print or save as PDF…')), h('p', { class: 'muted' }, `Last scan ${time(snap.ts)}`)];
     out.push(h('div', { class: 'card hero' }, ring([...parts, ['Free', o.free, 'var(--track)']], size(o.free), `free of ${size(o.total)}`),
       h('div', { class: 'keys' }, h('h2', {}, `${size(used)} used`), parts.map(p => h('div', {}, h('i', { class: 'key', style: 'background:' + p[2] }), p[0], h('span', { class: 'num' }, size(p[1])))))));
     const clean = h('button', { class: 'card tile action', onclick: () => go('Cleaner') }, h('small', {}, 'Safe to clean'), h('b', {}, '…'), h('small', {}, 'Open Cleaner ›'));
-    if (o.scanned) call('cleanable').then(r => clean.querySelector('b').textContent = size(r.items.filter(i => i.safety === 'safe').reduce((a, i) => a + i.size, 0))).catch(() => {}); else clean.querySelector('b').textContent = '–';
+    if (o.scanned) call('cleanable').then(r => clean.querySelector('b').textContent = size(r.items.filter(i => i.safety === 'safe' && !ELSEWHERE.includes(i.group)).reduce((a, i) => a + i.size, 0))).catch(() => {}); else clean.querySelector('b').textContent = '–';
     out.push(h('div', { class: 'tiles' }, clean,
       h('button', { class: 'card tile action', onclick: () => go('What changed') }, h('small', {}, 'Since yesterday'), h('b', { class: 'num' }, o.today == null ? '–' : delta(o.today)), h('small', {}, o.days.length < 2 ? 'From today’s first reading ›' : 'See what changed ›')),
       tile('Full in about', o.forecast ? (o.forecast > 730 ? Math.round(o.forecast / 365) + ' years' : Math.round(o.forecast) + ' days') : '–', o.forecast ? 'If growth continues as it has' : o.days.length < 3 ? 'Needs three days of history' : 'Usage isn’t growing')));
@@ -236,6 +267,7 @@ const pages = {
       out.push(card(h('div', { class: 'row' }, h('h2', { class: 'grow' }, 'Used and free space per day'), h('select', { 'aria-label': 'Show', onchange: e => { measure = e.target.value; go(page); } }, Object.entries(MEASURES).map(([k, m]) => h('option', { value: k, selected: k === measure }, m[0]))), h('select', { 'aria-label': 'Period', onchange: e => { range = +e.target.value; go(page); } },
         [[7, 'Week'], [30, 'Month'], [365, 'Year']].map(([n, t]) => h('option', { value: n, selected: n === range }, t)))), lineChart(days.length ? days : o.days.slice(-1), o.total, MEASURES[measure][0] + ' space per day', MEASURES[measure][1], MEASURES[measure][2]),
         o.days.length === 1 && h('p', { class: 'muted' }, 'History starts today. The line grows as days are recorded.'),
+        h('div', { class: 'row', style: 'margin-top:8px' }, h('span', { class: 'grow' }), exportButton('Diskly daily space', () => [['Day', 'Used (bytes)', 'Free (bytes)'], ...o.days.map(d => [d.day, d.used, d.free])])),
         h('details', {}, h('summary', {}, 'Show as table'), table(['Day', '#Used', '#Free'], days.slice().reverse().map(d => h('tr', {}, h('td', {}, d.day), h('td', { class: 'num' }, size(d.used)), h('td', { class: 'num' }, size(d.free))))))));
     }
     if (o.top.length) out.push(card(h('h2', {}, 'Biggest folders'), table(['Folder', '', '#Size', ''], o.top.map(t => h('tr', {}, h('td', { class: 'path' }, h('button', { class: 'link ell', style: 'max-width:100%', tip: t.path, onclick: () => { where = t.path; go('Explorer'); } }, short(t.path))),
@@ -261,15 +293,18 @@ const pages = {
   async Explorer() {
     where ||= HOME;
     const f = await call('folder', { path: where }), into = p => { where = p; go('Explorer'); };
-    const parts = where.split('/').filter(Boolean), crumbs = [h('button', { class: 'link', onclick: () => into('/') }, 'SSD')];
-    parts.forEach((p, i) => crumbs.push('›', h('button', { class: 'link', onclick: () => into('/' + parts.slice(0, i + 1).join('/')) }, p)));
-    return [...head('Explorer', `${size(f.size)} in ${count(f.files)} files`), h('div', { class: 'row', style: 'gap:2px' }, crumbs), card(treemap(f.items, into)),
+    const drive = (OV.drive_scans || []).find(d => where === d || where.startsWith(d + '/')), root = drive || '/';
+    const parts = where.slice(root.length).split('/').filter(Boolean), crumbs = [h('button', { class: 'link', onclick: () => into(root) }, drive ? drive.split('/').pop() : 'SSD')];
+    parts.forEach((p, i) => crumbs.push('›', h('button', { class: 'link', onclick: () => into(root.replace(/\/$/, '') + '/' + parts.slice(0, i + 1).join('/')) }, p)));
+    const drives = (OV.drive_scans || []).length ? h('select', { 'aria-label': 'Drive', onchange: e => into(e.target.value) }, h('option', { value: HOME, selected: !drive }, 'This Mac'), OV.drive_scans.map(d => h('option', { value: d, selected: d === drive }, d.split('/').pop()))) : null;
+    return [h('div', { class: 'row' }, h('h1', { class: 'grow' }, 'Explorer'), drives, exportButton('Diskly folder', () => [['Name', 'Path', 'Folder', 'Size (bytes)'], ...f.items.map(i => [i.name, i.path, i.dir ? 'yes' : 'no', i.size])])), h('p', { class: 'muted' }, `${size(f.size)} in ${count(f.files)} files`), h('div', { class: 'row', style: 'gap:2px' }, crumbs), card(treemap(f.items, into)),
       card(grid(f.items, [colBox(), { t: 'Name', v: i => i.name, cell: i => h('td', { class: 'path' }, i.dir ? h('button', { class: 'link ell', style: 'max-width:100%', onclick: () => into(i.path) }, i.name) : h('div', { class: 'ell', tip: i.path }, i.name)) },
         { cell: i => h('td', {}, h('div', { class: 'meter' }, h('i', { style: `width:${f.size ? Math.min(100, i.size / f.size * 100) : 0}%` }))) }, colSize, colShow], { search: 'Search this folder', text: i => i.name, empty: 'Empty, or not readable without Full Disk Access.' }))];
   },
 
   async Cleaner() {
     const r = await call('cleanable'), groups = {};
+    r.items = r.items.filter(i => !ELSEWHERE.includes(i.group));
     r.items.forEach(i => (groups[i.group] ||= []).push(i));
     const sum = l => l.reduce((a, i) => a + i.size, 0), safe = r.items.filter(i => i.safety === 'safe');
     const out = [...head('Cleaner', 'Caches, logs and leftovers. Items go to the Trash, so you can undo.'),
@@ -286,12 +321,60 @@ const pages = {
     });
     out.push(h('input', { type: 'search', class: 'search', style: 'margin-top:14px', placeholder: 'Search caches, logs and installers', 'aria-label': 'Search', oninput: e => parts.forEach(p => p.filter(e.target.value.trim())) }), parts.map(p => p.c));
     const tools = card(h('h2', {}, 'System and developer tools'), h('p', { class: 'muted' }, 'Checking…'));
-    call('tools').then(ts => tools.replaceChildren(h('h2', {}, 'System and developer tools'), h('p', { class: 'muted' }, 'These don’t use the Trash and can’t be undone.'), table(['Tool', ''], ts.map(t => h('tr', {}, h('td', {}, t.name, h('div', { class: 'muted' }, t.detail), h('div', { class: 'muted' }, t.note)),
+    call('tools').then(ts => tools.replaceChildren(h('h2', {}, 'System and developer tools'), h('p', { class: 'muted' }, 'Build folders in your projects are on the Old projects page. These tools don’t use the Trash and can’t be undone.'), table(['Tool', ''], ts.map(t => h('tr', {}, h('td', {}, t.name, h('div', { class: 'muted' }, t.detail), h('div', { class: 'muted' }, t.note)),
       h('td', { class: 'num' }, h('button', { class: 'danger', disabled: !t.ready, onclick: async () => { if (await ask(`${t.name}: delete?`, h('p', {}, t.note), 'Delete', true)) { try { toast(await call('run_tool', { id: t.id })); go(page); } catch (e) { toast(String(e)); } } } }, 'Delete…'))))))).catch(e => toast(String(e)));
     const volumes = h('div');
     call('docker_volumes').then(v => v.length && volumes.replaceChildren(card(h('h2', {}, 'Docker volumes'), h('p', { class: 'muted' }, 'Only shown here, because volumes often hold databases. Remove one with “docker volume rm” once you’re sure.'),
       table(['Volume', 'In use', '#Size'], v.map(x => h('tr', {}, h('td', { class: 'path' }, h('div', { class: 'ell', tip: x.name }, x.name)), h('td', {}, x.used ? 'Yes' : 'No'), h('td', { class: 'num' }, x.size))))))).catch(() => {});
     return [...out, tools, volumes];
+  },
+
+  async 'Old projects'() {
+    const l = await call('projects'), list = h('div'), sum = r => r.reduce((a, p) => a + p.size, 0);
+    const idle = h('select', { 'aria-label': 'Last changed' }, [[0, 'Any project'], [30, 'Not changed for a month'], [90, 'Not changed for 3 months'], [180, 'Not changed for 6 months'], [365, 'Not changed for a year']].map(([v, t]) => h('option', { value: v, selected: v === 90 }, t)));
+    let rows = [];
+    const draw = () => { const cut = Date.now() / 1000 - idle.value * 86400; rows = l.filter(p => +idle.value === 0 || p.touched < cut);
+      list.replaceChildren(h('p', {}, rows.length ? `${size(sum(rows))} in ${count(rows.length)} build ${rows.length === 1 ? 'folder' : 'folders'}, in ${count(new Set(rows.map(r => r.project)).size)} ${new Set(rows.map(r => r.project)).size === 1 ? 'project' : 'projects'}` : ''),
+        card(grid(rows, [colBox(p => !!p.blocked), { t: 'Project', v: p => p.project, cell: p => pathCell(p.project, p.blocked ? p.kind + ' · can’t be removed here' : p.kind) }, { t: 'Last changed', num: true, v: p => p.touched, cell: p => h('td', { class: 'num' }, p.touched ? date(p.touched) : '–') }, colSize, colShow],
+          { search: 'Search projects', text: p => short(p.path) + ' ' + p.kind, sort: [3, -1], empty: l.length ? 'No project matches. Try a shorter time.' : 'No build folders of 1 MB or more in your projects.' }))); };
+    idle.onchange = draw; draw();
+    return [...head('Old projects', 'Build folders and installed packages inside your projects, such as node_modules. Building or installing again recreates them.'),
+      h('div', { class: 'row' }, idle, h('button', { onclick: () => { rows.filter(p => !p.blocked).forEach(p => picked.set(p.path, p.size)); document.querySelectorAll('input[data-path]').forEach(i => i.checked = picked.has(i.dataset.path)); drawBar(); } }, 'Select all shown')), list];
+  },
+
+  async 'iCloud Drive'() {
+    const r = await call('icloud'), total = r.files.reduce((a, f) => a + f.size, 0);
+    const out = [...head('iCloud Drive', 'Files that are safely in iCloud but also take space on this Mac. Removing the download keeps them in iCloud Drive, ready to open.')];
+    if (!r.full_access) out.push(h('p', { class: 'muted' }, 'Only Desktop and Documents are checked. Turn on Full Disk Access to include the rest of iCloud Drive.'));
+    if (!r.files.length) return [...out, empty('iCloud Drive', 'Nothing to free up', 'No downloaded iCloud Drive files of 1 MB or more were found, or iCloud Drive isn’t on for this Mac.')];
+    return [...out, h('div', { class: 'tiles' }, tile('Downloaded from iCloud', size(total), `${count(r.files.length)} files of 1 MB or more`)),
+      card(grid(r.files, [colBox(), { t: 'File', v: f => f.path, cell: f => pathCell(f.path) }, { t: 'Last used', num: true, v: f => f.used, cell: f => h('td', { class: 'num' }, date(f.used)) }, colSize, colShow], { search: 'Search files', text: f => short(f.path), sort: [3, -1] }))];
+  },
+
+  async 'Backups & mail'() {
+    const r = await call('cleanable'), of = g => r.items.filter(i => i.group === g);
+    const list = l => grid(l, [colBox(i => i.safety === 'keep'), { t: 'Item', v: i => i.name, cell: i => h('td', { class: 'path' }, h('div', { class: 'ell', tip: i.path }, i.name), h('div', { class: 'muted' }, i.note)) },
+      { t: 'Safety', v: i => i.safety, cell: i => h('td', {}, h('span', { class: 'tag' }, TAGS[i.safety])) }, colSize, colShow], { empty: 'Nothing of 500 KB or more.' });
+    return [...head('Backups & mail', 'iPhone and iPad backups, iOS update files, and attachments kept by Mail and Messages.'),
+      !OV.full_access && h('p', { class: 'muted' }, 'macOS hides these folders until Diskly has Full Disk Access, so this page may look empty.'),
+      card(h('h2', {}, 'iPhone and iPad'), list(of('iPhone and iPad')), h('p', { class: 'muted', style: 'margin-top:8px' }, 'To make a new backup first, connect the device and open it in Finder.')),
+      card(h('h2', {}, 'Mail and Messages'), list(of('Mail and Messages')))];
+  },
+
+  async Drives() {
+    const r = await call('drives'), out = [...head('Drives', 'External drives connected to this Mac, with their space over time. Diskly records it while the drive is connected.')];
+    if (!r.connected.length) out.push(empty('Drives', 'No external drives', 'Connect a USB or Thunderbolt drive to see its space and history here.'));
+    for (const { drive: d, days, scanned } of r.connected) {
+      const used = d.total - d.free;
+      out.push(card(h('div', { class: 'row' }, h('h2', { class: 'grow', style: 'margin:0' }, d.name, ' ', h('span', { class: 'tag' }, d.bus || 'External'), !d.writable && h('span', { class: 'tag' }, 'Read only')),
+          scanned && h('button', { onclick: () => { where = d.path; open('Explorer'); } }, 'Explore'), h('button', { class: scanned ? '' : 'primary', disabled: scanning, onclick: () => { call('scan_drive', { path: d.path }).catch(e => toast(String(e))); setTimeout(watch, 50); } }, scanned ? 'Scan again' : 'Scan'), reveal(d.path)),
+        h('div', { class: 'meter', style: 'margin:12px 0 6px', role: 'img', 'aria-label': `${Math.round(used / d.total * 100)}% used` }, h('i', { style: `width:${used / d.total * 100}%` })),
+        h('p', { class: 'muted' }, `${size(d.free)} free of ${size(d.total)}`), days.length ? lineChart(days, d.total, d.name + ': used and free space per day', [USED, FREE], true) : null,
+        days.length === 1 && h('p', { class: 'muted' }, 'History starts today.')));
+    }
+    if (r.known.length) out.push(card(h('h2', {}, 'Seen before'), table(['Drive', '#Last seen', '#Used', '#Size'], r.known.map(k => h('tr', {}, h('td', {}, k.name), h('td', { class: 'num' }, time(k.ts)), h('td', { class: 'num' }, size(k.used)), h('td', { class: 'num' }, size(k.total)))))));
+    out.push(h('p', { class: 'muted' }, 'To move large files to a drive, select them in Large & old files or Explorer and choose Move to drive. Diskly checks the copy before it removes anything.'));
+    return out;
   },
 
   async 'Cache growth'() {
@@ -311,11 +394,12 @@ const pages = {
   async 'Large & old files'() {
     const mb = h('select', { 'aria-label': 'Size' }, [[1, '1 MB'], [50, '50 MB'], [100, '100 MB'], [500, '500 MB'], [1000, '1 GB']].map(([v, t]) => h('option', { value: v, selected: v === 100 }, 'Over ' + t)));
     const idle = h('select', { 'aria-label': 'Last used' }, [[0, 'Any age'], [30, 'Not used for a month'], [180, 'Not used for 6 months'], [365, 'Not used for a year']].map(([v, t]) => h('option', { value: v }, t))), list = card();
-    const draw = async () => { const l = await call('large_files', { minMb: +mb.value, idleDays: +idle.value });
+    let last = [];
+    const draw = async () => { const l = last = await call('large_files', { minMb: +mb.value, idleDays: +idle.value });
       list.replaceChildren(grid(l, [colBox(f => !!f.blocked), { t: 'File', v: f => f.path, cell: f => pathCell(f.path, f.blocked ? 'Can’t be removed here' : f.kind === 'managed' ? 'Belongs to an app or tool. Removing it may break something.' : null) },
         { t: 'Last used', num: true, v: f => f.used, cell: f => h('td', { class: 'num' }, date(f.used)) }, colSize, colShow], { search: 'Search by name or folder', text: f => short(f.path), sort: [3, -1], empty: 'No files match.' }), l.length === 3000 ? h('p', { class: 'muted' }, 'Showing the 3,000 largest.') : ''); };
     mb.onchange = idle.onchange = () => draw().catch(e => toast(String(e))); await draw();
-    return [...head('Large & old files', 'Last used is approximate: backups and search can count as a use.'), h('div', { class: 'row' }, mb, idle), list];
+    return [...head('Large & old files', 'Last used is approximate: backups and search can count as a use. Press Space on a row to preview it.'), h('div', { class: 'row' }, mb, idle, h('span', { class: 'grow' }), exportButton('Diskly large files', () => [['Path', 'Size (bytes)', 'Last used', 'Modified'], ...last.map(f => [f.path, f.size, iso(f.used), iso(f.modified)])])), list];
   },
 
   async Duplicates() {
@@ -355,24 +439,55 @@ const pages = {
   async 'Cleanup history'() {
     const l = await call('cleanups');
     const back = async (c, b) => { b.disabled = true; try { await call('put_back', { id: c.id }); toast(`Put back ${short(c.path)}.`); go(page); } catch (e) { b.disabled = false; toast(String(e)); } };
-    return [...head('Cleanup history', 'Everything Diskly has moved or deleted. Items still in the Trash can be put back.'), card(grid(l, [{ t: 'When', v: c => c.ts, num: true, cell: c => h('td', { class: 'num' }, time(c.ts)) }, { t: 'Item', v: c => c.path, cell: c => pathCell(c.path) }, { t: 'Action', v: c => c.action, cell: c => h('td', {}, c.action) }, colSize,
+    return [h('div', { class: 'row' }, h('h1', { class: 'grow' }, 'Cleanup history'), exportButton('Diskly cleanup history', () => [['When', 'Item', 'Action', 'Size (bytes)'], ...l.map(c => [iso(c.ts), c.path, c.action, c.size])])), h('p', { class: 'muted' }, 'Everything Diskly has moved or deleted. Items still in the Trash can be put back.'), card(grid(l, [{ t: 'When', v: c => c.ts, num: true, cell: c => h('td', { class: 'num' }, time(c.ts)) }, { t: 'Item', v: c => c.path, cell: c => pathCell(c.path) }, { t: 'Action', v: c => c.action, cell: c => h('td', {}, c.action) }, colSize,
       { cell: c => h('td', {}, c.can_restore && h('button', { onclick: e => back(c, e.target) }, 'Put back')) }], { search: 'Search history', text: c => short(c.path), empty: 'Nothing yet. Items you clean will be listed here.' }))];
   },
 
   async Settings() {
-    const s = await call('get_settings'), on = v => h('input', { type: 'checkbox', checked: v }), login = on(s.login), alerts = on(s.alerts), weekly = on(s.weekly), bar = on(s.menu_bar);
+    const s = await call('get_settings'), on = v => h('input', { type: 'checkbox', checked: v }), login = on(s.login), alerts = on(s.alerts), weekly = on(s.weekly), bar = on(s.menu_bar), erase = on(s.auto_erase), updates = on(s.updates), upd = h('div');
+    const autoDays = h('select', { 'aria-label': 'How often' }, [[0, 'Never'], [7, 'Every week'], [30, 'Every month']].map(([v, t]) => h('option', { value: v, selected: v === s.auto_clean_days }, t)));
     const hours = h('select', {}, [[6, 'Every 6 hours'], [12, 'Every 12 hours'], [24, 'Once a day'], [0, 'Only when I ask']].map(([v, t]) => h('option', { value: v, selected: v === s.scan_hours }, t))), gbs = h('input', { type: 'number', min: 1, value: s.alert_gb }), ex = h('div');
     let list = s.exclude.slice();
     const drawList = () => ex.replaceChildren(list.length ? table(['Folder', ''], list.map(p => h('tr', {}, pathCell(p), h('td', { class: 'num' }, h('button', { onclick: () => { list = list.filter(x => x !== p); drawList(); } }, 'Remove'))))) : h('p', { class: 'muted' }, 'No folders yet.'));
     drawList();
     return [...head('Settings', 'History is kept only on this Mac.'), card(h('label', { class: 'set' }, 'Scan', hours), h('label', { class: 'set' }, login, 'Open Diskly at login, in the background'), h('label', { class: 'set' }, bar, h('span', {}, 'Show Diskly in the menu bar', h('div', { class: 'muted' }, 'When hidden, Diskly keeps running. Open it from the Dock.'))), h('label', { class: 'set' }, alerts, 'Alert me when the disk is almost full or grows in a day by more than', gbs, 'GB'), h('label', { class: 'set' }, weekly, 'Send a weekly summary'), h('button', { onclick: async e => { e.target.disabled = true; try { await call('test_notification'); toast('Notification sent.'); } catch (x) { toast(String(x)); } e.target.disabled = false; } }, 'Send a test notification')),
+      card(h('h2', {}, 'Automatic cleaning'), h('label', { class: 'set' }, 'Clean safe caches and logs', autoDays), h('label', { class: 'set' }, erase, 'Erase them from the Trash after a week'),
+        h('p', { class: 'muted' }, 'Only items marked ✓ Safe in the Cleaner’s cache, browser, developer and log groups, and never those of an app that is open. Each one is listed in Cleanup history and can be put back while it’s in the Trash.')),
+      card(h('h2', {}, 'Updates'), h('label', { class: 'set' }, updates, h('span', {}, 'Check for updates once a week', h('div', { class: 'muted' }, 'Diskly asks GitHub for the latest version. Nothing about you or your files is sent.'))),
+        h('div', { class: 'row' }, h('button', { onclick: e => checkUpdate(e.target, upd) }, 'Check now'), h('span', { class: 'muted' }, `You have Diskly ${OV.version}.`)), upd),
       card(h('h2', {}, 'Never clean these'), h('p', { class: 'muted' }, 'Diskly refuses to remove these folders or anything inside them.'), ex, h('button', { style: 'margin-top:10px', onclick: async () => { try { const p = await call('pick_folder'); if (p && !list.includes(p)) { list.push(p); drawList(); } } catch (e) { toast(String(e)); } } }, 'Add folder…')),
       h('button', { class: 'primary', onclick: async () => {
         if (!(+gbs.value > 0)) return toast('Enter an alert size above 0 GB.');
-        try { await call('save_settings', { settings: { scan_hours: +hours.value, alert_gb: +gbs.value, alerts: alerts.checked, weekly: weekly.checked, menu_bar: bar.checked, exclude: list }, login: login.checked }); toast('Settings saved.'); } catch (e) { toast(String(e)); } } }, 'Save'),
-      card(h('h2', {}, 'Full Disk Access'), h('p', {}, s.full_access ? '✓ On. Diskly can measure everything in your account.' : 'Off. App containers, Mail, Photos and the Trash aren’t measured.'), h('button', { onclick: () => call('open_privacy') }, 'Open Privacy settings')), card(h('h2', {}, 'Full rescan'), h('p', {}, 'Scans normally read only the folders that changed. Diskly reads everything again once a week, or when you ask.'), h('button', { onclick: () => scan(true) }, 'Rescan everything')), h('p', { class: 'muted' }, 'History file: ' + short(s.data))];
+        try { await call('save_settings', { settings: { ...s, scan_hours: +hours.value, alert_gb: +gbs.value, alerts: alerts.checked, weekly: weekly.checked, menu_bar: bar.checked, exclude: list, auto_clean_days: +autoDays.value, auto_erase: erase.checked, updates: updates.checked }, login: login.checked }); toast('Settings saved.'); } catch (e) { toast(String(e)); } } }, 'Save'),
+      card(h('h2', {}, 'Full Disk Access'), h('p', {}, s.full_access ? '✓ On. Diskly can measure everything in your account.' : 'Off. App containers, Mail, Photos and the Trash aren’t measured.'), h('button', { onclick: () => call('open_privacy') }, 'Open Privacy settings')), card(h('h2', {}, 'Full rescan'), h('p', {}, 'Scans normally read only the folders that changed. Diskly reads everything again once a week, or when you ask.'), h('button', { onclick: () => scan(true) }, 'Rescan everything')),
+      card(h('h2', {}, 'Shortcuts'), table(['Key', 'Does'], [['⌘1 – ⌘9', 'Open a page from the sidebar'], ['⌘R', 'Scan now'], ['⌘,', 'Settings'], ['Space', 'Preview the file under the pointer with Quick Look']].map(([k, d]) => h('tr', {}, h('td', { class: 'num' }, k), h('td', {}, d)))), h('button', { style: 'margin-top:10px', onclick: tour }, 'Show the welcome tour')),
+      h('p', { class: 'muted' }, 'History file: ' + short(s.data))];
   },
 };
+
+const ELSEWHERE = ['iPhone and iPad', 'Mail and Messages'];
+async function checkUpdate(btn, out) {
+  btn.disabled = true;
+  try { const u = await call('check_update'); OV.update = u;
+    out.replaceChildren(u ? h('div', { style: 'margin-top:10px' }, h('p', {}, h('b', {}, `Diskly ${u.version} is available.`)), u.notes && h('p', { class: 'muted', style: 'white-space:pre-line' }, u.notes.slice(0, 600)),
+      h('div', { class: 'row' }, u.dmg && h('button', { class: 'primary', onclick: async () => { if (!await ask(`Install Diskly ${u.version}?`, h('p', {}, 'Diskly downloads it, checks that it is signed by its developer and approved by Apple, then restarts.'), 'Install and restart')) return; toast('Downloading the update…'); try { await call('install_update'); } catch (e) { toast(String(e)); } } }, 'Install and restart'), h('button', { onclick: () => call('open_release') }, 'Release page')))
+      : h('p', { class: 'muted', style: 'margin-top:10px' }, `Diskly ${OV.version} is the latest version.`));
+  } catch (e) { out.replaceChildren(h('p', { class: 'muted', style: 'margin-top:10px' }, String(e))); }
+  btn.disabled = false;
+}
+function tour() {
+  const d = $('dialog'), steps = [
+    ['Overview', 'Welcome to Diskly', 'Diskly measures your SSD every day, so you can see what grew and when, and clean up safely. Your files and history never leave this Mac.'],
+    ['Settings', 'Give Diskly Full Disk Access', 'Without it, macOS hides Mail, Messages, Photos, app data and the Trash, so Diskly can’t measure them. Turn Diskly on in Privacy & Security › Full Disk Access, then reopen it.', h('button', { onclick: () => call('open_privacy') }, 'Open Privacy settings')],
+    ['Cleaner', 'Safe, Review and Don’t touch', '✓ Safe items are rebuilt by apps when needed. ! Review items need a look first. ✕ Don’t touch items are shown but locked. Removed items go to the Trash, and you can put them back from Cleanup history.'],
+    ['Drives', 'Always there, in the menu bar', 'The menu bar shows your free space and a 7-day chart. Press Space on any file to preview it, and ⌘R to scan.'],
+  ];
+  let i = 0;
+  const finish = () => { d.close(); call('finish_tour').catch(() => {}); };
+  const draw = () => { const [ic, t, text, extra] = steps[i]; d.replaceChildren(h('div', { class: 'tour' }, icon(ic, 40), h('h2', {}, t), h('p', {}, text), extra || '', h('div', { class: 'dots', 'aria-label': `Step ${i + 1} of ${steps.length}` }, steps.map((_, n) => h('i', { class: n === i && 'on' })))),
+    h('div', { class: 'row' }, h('button', { onclick: finish }, 'Skip'), h('span', { class: 'grow' }), i > 0 && h('button', { onclick: () => { i--; draw(); } }, 'Back'), h('button', { class: 'primary', autofocus: true, onclick: () => { if (i < steps.length - 1) { i++; draw(); } else finish(); } }, i < steps.length - 1 ? 'Next' : 'Get started'))); };
+  d.oncancel = finish; draw(); if (!d.open) d.showModal();
+}
 
 const iconCache = new Map();
 function appIcon(a) {
@@ -383,8 +498,8 @@ function appIcon(a) {
 }
 
 // ---- Shell ----
-const needsScan = ['Explorer', 'Cache growth', 'Cleaner', 'Large & old files', 'Duplicates', 'Apps'];
-const SECTIONS = { '': ['Overview', 'What changed', 'Explorer'], 'Clean up': ['Cleaner', 'Cache growth', 'Large & old files', 'Duplicates', 'Apps'], Drive: ['SSD health', 'Cleanup history', 'Settings'] };
+const needsScan = ['Explorer', 'Cache growth', 'Cleaner', 'Old projects', 'iCloud Drive', 'Backups & mail', 'Large & old files', 'Duplicates', 'Apps'];
+const SECTIONS = { '': ['Overview', 'What changed', 'Explorer'], 'Clean up': ['Cleaner', 'Old projects', 'iCloud Drive', 'Backups & mail', 'Cache growth', 'Large & old files', 'Duplicates', 'Apps'], Drives: ['Drives', 'SSD health', 'Cleanup history', 'Settings'] };
 const order = Object.values(SECTIONS).flat();
 const open = p => { if (p !== page) { picked.clear(); drawBar(); } go(p); };
 function drawNav() {
@@ -399,14 +514,20 @@ addEventListener('keydown', e => {
   if (e.metaKey && /^[0-9]$/.test(e.key)) { const p = order[(+e.key + 9) % 10]; if (p) { e.preventDefault(); open(p); } }
   else if (e.metaKey && e.key === 'r') { e.preventDefault(); scan(); }
   else if (e.metaKey && e.key === ',') { e.preventDefault(); open('Settings'); }
+  else if (e.key === ' ' && !e.metaKey && !/^(INPUT|SELECT|TEXTAREA|BUTTON)$/.test(document.activeElement?.tagName)) {
+    const r = [...document.querySelectorAll('[data-ql]')].find(x => x.matches(':hover') && x.dataset.ql);
+    if (r) { e.preventDefault(); call('quick_look', { path: r.dataset.ql }).catch(x => toast(String(x))); }
+  }
 });
 async function go(p) {
   const mine = ++visit, moved = p !== page; page = p; $('tip').hidden = true; drawNav();
   if (moved) $('view').replaceChildren(h('h1', {}, p), h('div', { class: 'card skeleton' }), h('div', { class: 'card skeleton' }));
   try {
     OV = await call('overview'); HOME = OV.home;
-    drawNav(); $('banner').hidden = OV.full_access || !OV.snapshots.length || p !== 'Overview';
-    $('banner').replaceChildren('Some folders are hidden from Diskly. Turn on Full Disk Access, then reopen the app. ', h('button', { class: 'link', onclick: () => call('open_privacy') }, 'Open Privacy settings'));
+    drawNav();
+    const notes = [!OV.full_access && OV.snapshots.length && h('div', {}, 'Some folders are hidden from Diskly. Turn on Full Disk Access, then reopen the app. ', h('button', { class: 'link', onclick: () => call('open_privacy') }, 'Open Privacy settings')),
+      OV.update && h('div', {}, `Diskly ${OV.update.version} is available. `, h('button', { class: 'link', onclick: () => open('Settings') }, 'See the update'))].filter(Boolean);
+    $('banner').hidden = !notes.length || p !== 'Overview'; $('banner').replaceChildren(...notes);
     const out = needsScan.includes(p) && !OV.scanned ? [...head(p, ''), empty(p, scanning ? 'Scanning your SSD' : 'Scan first', scanning ? 'This page fills in when the scan finishes.' : 'This page needs a fresh scan of your SSD.', scanButton())] : await pages[p]();
     if (mine !== visit) return;
     $('view').replaceChildren(...[out].flat(9));
@@ -433,4 +554,4 @@ window.__TAURI__.event.listen('scanned', () => { if (!$('dialog').open && !picke
 window.__TAURI__.event.listen('menu-bar-hidden', async () => { if (!$('dialog').open) await go('Settings'); toast('Diskly is hidden from the menu bar and still running. You can show it again here in Settings.'); });
 window.__TAURI__.event.listen('reading', () => { if (page === 'Overview' && !$('dialog').open) go(page); });
 setInterval(async () => { if (!scanning && (await call('progress')).scanning) watch(); }, 3000);
-go('Overview').then(() => { if (OV && OV.snapshots.length && !OV.scanned) scan(); });
+go('Overview').then(async () => { if (OV && OV.snapshots.length && !OV.scanned) scan(); if (!(await call('get_settings')).toured) tour(); });

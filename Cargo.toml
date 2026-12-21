@@ -1,6 +1,6 @@
 [package]
 name = "diskly"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 description = "Track, explore and clean your Mac's SSD"
 
@@ -18,7 +18,7 @@ plist = "1"
 blake3 = "1"
 objc2 = "0.6"
 block2 = "0.6"
-objc2-foundation = { version = "0.3", features = ["NSFileManager", "NSURL", "NSString", "NSError"] }
+objc2-foundation = { version = "0.3", features = ["NSFileManager", "NSURL", "NSString", "NSError", "NSValue"] }
 objc2-app-kit = { version = "0.3", features = ["NSOpenPanel", "NSSavePanel", "NSPanel", "NSWindow", "NSResponder", "NSApplication"] }
 objc2-user-notifications = "0.3"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }

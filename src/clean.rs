@@ -2,7 +2,7 @@
 use crate::scan::{FileInfo, Scan};
 use rayon::prelude::*;
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
@@ -145,24 +145,124 @@ pub fn items(scan: &Scan, home: &Path, fda: bool, exclude: &[String], system: bo
         ("Library/Developer/Xcode/Archives", "Xcode archives", "review", "Needed to read crash reports of apps you shipped."),
         ("Library/Developer/CoreSimulator/Caches", "Simulator caches", "safe", "Rebuilt by the simulator."),
     ] { add(home.join(rel), name.into(), "Developer", safety, note) }
-    for a in &scan.artifacts {
-        let parent = Path::new(&a.path).parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        add(a.path.clone().into(), format!("{parent} – {}", a.kind), "Project files", "review", "Can be recreated by installing or building the project again.")
-    }
     let now = chrono::Local::now().timestamp();
     if system { for (p, n) in subfolders(&std::env::temp_dir()) {
         let old = fs::symlink_metadata(&p).map(|m| now - m.mtime() > 3 * 86400).unwrap_or(false);
         if old { add(p, n, "Temporary files", "review", "Untouched for three days. An app that is still open may need it.") }
     } }
+    let apps = app_names(home, system);
     for f in scan.files.iter().filter(|f| f.kind == "installer") {
         let n = Path::new(&f.path).file_name().unwrap().to_string_lossy().into_owned();
-        add(f.path.clone().into(), n, "Installers", "review", "Not needed once the app is installed, but check that you can download it again.")
+        match installer_for(&n, &apps) {
+            Some(a) => add(f.path.clone().into(), n, "Installers", "safe", &format!("{a} is already installed. The maker's website has the installer if you need it again.")),
+            None => add(f.path.clone().into(), n, "Installers", "review", "Not needed once the app is installed, but check that you can download it again."),
+        }
     }
     for (p, n) in subfolders(&lib.join("Application Support/MobileSync/Backup")) {
-        add(p, format!("iPhone or iPad backup {}", n.chars().take(8).collect::<String>()), "Device backups", "review", "This may be your only backup of that device.")
+        let name = backup_name(&p, &n);
+        add(p, name, "iPhone and iPad", "review", "This may be your only backup of that device. Finder can make a new one when it's connected.")
+    }
+    for d in ["iPhone", "iPad", "iPod"] {
+        for (p, n) in subfolders(&lib.join(format!("iTunes/{d} Software Updates"))).into_iter().filter(|(_, n)| n.ends_with(".ipsw")) {
+            add(p, n, "iPhone and iPad", "safe", "A copy of iOS kept after an update or restore. Downloaded again when needed.")
+        }
+    }
+    add(lib.join("Containers/com.apple.mail/Data/Library/Mail Downloads"), "Opened Mail attachments".into(), "Mail and Messages", "review", "Copies made when you opened attachments. The originals stay in your email.");
+    add(lib.join("Messages/Attachments"), "Messages attachments".into(), "Mail and Messages", "keep", "Photos and files from your conversations. Remove them in Messages, by deleting conversations or choosing Settings › General › Keep messages.");
+    let mail: Vec<_> = scan.named(&lib.join("Mail").to_string_lossy(), "Attachments");
+    let mail_size: u64 = mail.iter().map(|m| m.1).sum();
+    if mail_size >= 500_000 {
+        out.push(Item { path: lib.join("Mail").to_string_lossy().into_owned(), name: "Mail attachments".into(), group: "Mail and Messages", size: mail_size, safety: "keep",
+            note: format!("Saved in {} mailbox folders. Mail downloads them again from your email when needed. Removing them by hand can confuse Mail, so Diskly only shows them.", mail.len()) });
     }
     out.sort_by(|a, b| b.size.cmp(&a.size));
     out
+}
+
+fn app_names(home: &Path, system: bool) -> Vec<String> {
+    let mut dirs = vec![home.join("Applications")];
+    if system { dirs.push("/Applications".into()) }
+    dirs.iter().flat_map(|d| subfolders(d)).filter_map(|(_, n)| n.strip_suffix(".app").map(String::from)).collect()
+}
+fn key(s: &str) -> String { s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect() }
+
+/// The installed app an installer file is for, judged by its name: "Firefox 121.0.dmg" is Firefox's.
+pub fn installer_for(file: &str, apps: &[String]) -> Option<String> {
+    let stem = key(file.rsplit_once('.').map_or(file, |x| x.0));
+    let stem = stem.strip_prefix("install").filter(|s| !s.is_empty()).unwrap_or(&stem);
+    const TAIL: [&str; 10] = ["installer", "setup", "universal", "arm64", "aarch64", "macos", "mac", "osx", "darwin", "latest"];
+    apps.iter().filter(|a| {
+        let k = key(a);
+        k.len() >= 3 && stem.strip_prefix(k.as_str()).is_some_and(|r| r.is_empty() || r.starts_with(|c: char| c.is_ascii_digit()) || TAIL.iter().any(|t| r.starts_with(t)))
+    }).max_by_key(|a| key(a).len()).cloned()
+}
+
+/// "Anna's iPhone, backed up 3 Dec 2026", read from the backup's own Info.plist.
+pub fn backup_name(dir: &Path, id: &str) -> String {
+    let info = plist::Value::from_file(dir.join("Info.plist")).ok();
+    let d = info.as_ref().and_then(|v| v.as_dictionary());
+    let name = d.and_then(|d| d.get("Device Name")).and_then(|v| v.as_string()).map(String::from);
+    let when = d.and_then(|d| d.get("Last Backup Date")).and_then(|v| v.as_date())
+        .map(|t| chrono::DateTime::<chrono::Local>::from(std::time::SystemTime::from(t)).format("%-d %b %Y").to_string());
+    match (name, when) {
+        (Some(n), Some(w)) => format!("{n}, backed up {w}"),
+        (Some(n), None) => format!("{n} backup"),
+        _ => format!("Device backup {}", id.chars().take(8).collect::<String>()),
+    }
+}
+
+// ---- Old projects ----
+
+#[derive(Serialize, Clone)]
+pub struct Project { pub path: String, pub project: String, pub kind: &'static str, pub size: u64, pub touched: i64, pub blocked: Option<String> }
+
+/// Build folders inside projects, with when the project itself last changed.
+pub fn projects(scan: &Scan, home: &Path, exclude: &[String]) -> Vec<Project> {
+    let mut out: Vec<Project> = scan.artifacts.iter().filter(|a| a.size >= 1_000_000).filter_map(|a| {
+        let p = Path::new(&a.path);
+        let (dir, own) = (p.parent()?, p.file_name()?);
+        let others: HashSet<&str> = scan.artifacts.iter().filter_map(|b| Path::new(&b.path).strip_prefix(dir).ok()?.to_str()).collect();
+        // Newest change among the project's own top-level items, leaving build folders out.
+        let touched = fs::read_dir(dir).map(|r| r.flatten()
+            .filter(|e| e.file_name() != own && e.file_name() != ".DS_Store" && !others.contains(e.file_name().to_string_lossy().as_ref()))
+            .filter_map(|e| e.metadata().ok()).map(|m| m.mtime()).max().unwrap_or(0)).unwrap_or(0);
+        Some(Project { path: a.path.clone(), project: dir.to_string_lossy().into_owned(), kind: a.kind, size: a.size, touched, blocked: refusal(p, home, exclude) })
+    }).collect();
+    out.sort_by(|a, b| b.size.cmp(&a.size));
+    out
+}
+
+// ---- Automatic cleaning ----
+
+const BROWSER_IDS: [&str; 6] = ["com.google.chrome", "org.mozilla.firefox", "com.apple.safari", "com.brave.browser", "com.microsoft.edgemac", "company.thebrowser.browser"];
+
+/// Names and bundle identifiers of open apps, in lower case.
+pub fn running_apps() -> HashSet<String> {
+    let out = Command::new("/bin/ps").args(["-axo", "comm="]).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    let mut set = HashSet::new();
+    for l in out.lines() {
+        let Some(i) = l.find(".app/Contents/MacOS/") else { continue };
+        let app = Path::new(&l[..i + 4]);
+        if let Some(n) = app.file_stem() { set.insert(n.to_string_lossy().to_lowercase()); }
+        if let Ok(v) = plist::Value::from_file(app.join("Contents/Info.plist")) {
+            for k in ["CFBundleIdentifier", "CFBundleName"] {
+                if let Some(s) = v.as_dictionary().and_then(|d| d.get(k)).and_then(|v| v.as_string()) { set.insert(s.to_lowercase()); }
+            }
+        }
+    }
+    set
+}
+
+/// What automatic cleaning may take: safe caches and logs, never those of an open app.
+pub fn auto_ok(i: &Item, running: &HashSet<String>) -> bool {
+    if i.safety != "safe" || !matches!(i.group, "App caches" | "Browser caches" | "Developer" | "Logs") { return false }
+    let owner = i.name.split(" – ").next().unwrap_or("").to_lowercase();
+    if running.contains(&owner) { return false }
+    match i.group {
+        "Browser caches" => !BROWSER_IDS.iter().any(|b| running.contains(*b)) && !["google chrome", "firefox", "safari", "brave browser", "microsoft edge", "arc"].iter().any(|b| running.contains(*b)),
+        "Developer" if i.name.starts_with("Xcode") || i.name.starts_with("Simulator") => !running.contains("com.apple.dt.xcode") && !running.contains("simulator"),
+        _ => true,
+    }
 }
 
 // ---- Duplicates and similar photos ----
@@ -170,7 +270,7 @@ pub fn items(scan: &Scan, home: &Path, fda: bool, exclude: &[String], system: bo
 #[derive(Serialize, Clone)]
 pub struct Group { pub files: Vec<FileInfo>, pub waste: u64 }
 
-fn digest(path: &str, limit: Option<u64>) -> Option<blake3::Hash> {
+pub(crate) fn digest(path: &str, limit: Option<u64>) -> Option<blake3::Hash> {
     let f = fs::File::open(path).ok()?;
     let mut h = blake3::Hasher::new();
     let mut r = f.take(limit.unwrap_or(u64::MAX));

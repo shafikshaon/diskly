@@ -152,6 +152,12 @@ pub fn scan_disk(home: &Path, progress: &Progress, earlier: Option<(Scan, Change
     run(Path::new("/"), Some(tops), home, skip, dev, progress, earlier)
 }
 
+/// Scans an external drive, only to explore it: nothing on it is offered for cleaning.
+pub fn scan_volume(root: &Path, progress: &Progress) -> Result<Scan, String> {
+    let dev = fs::symlink_metadata(root).map_err(|e| e.to_string())?.st_dev();
+    run(root, None, Path::new("/nonexistent/home"), HashSet::new(), dev, progress, None)
+}
+
 #[cfg(test)]
 pub fn scan_folder(root: &Path, progress: &Progress, earlier: Option<(Scan, Changes)>) -> Result<Scan, String> {
     let dev = fs::symlink_metadata(root).map_err(|e| e.to_string())?.st_dev();
@@ -228,10 +234,21 @@ fn walk(path: &Path, name: String, ino: u64, parent: Env, old: Option<Dir>, ctx:
     let entries: Vec<_> = entries.flatten().collect();
     let in_home = path.starts_with(ctx.home);
     let mut own = Own::default();
+    let has = |f: &str| entries.iter().any(|e| e.file_name() == f);
+    let next_to = |f: &[&str]| path.parent().is_some_and(|p| f.iter().any(|f| p.join(f).exists()));
+    const GRADLE: [&str; 4] = ["build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts"];
     own.artifact = if env.artifact || env.managed || !in_home { None }
         else if name == "node_modules" { Some("node_modules") }
-        else if name == "target" && entries.iter().any(|e| e.file_name() == "CACHEDIR.TAG") { Some("Rust build folder") }
-        else if entries.iter().any(|e| e.file_name() == "pyvenv.cfg") { Some("Python environment") }
+        else if name == "target" && has("CACHEDIR.TAG") { Some("Rust build folder") }
+        else if has("pyvenv.cfg") { Some("Python environment") }
+        else if name == ".build" && next_to(&["Package.swift"]) { Some("Swift build folder") }
+        else if name == "Pods" && next_to(&["Podfile"]) { Some("CocoaPods") }
+        else if matches!(name.as_str(), ".next" | ".nuxt" | ".parcel-cache" | ".turbo" | ".svelte-kit") && next_to(&["package.json"]) { Some("JavaScript build cache") }
+        else if name == "build" && next_to(&GRADLE) { Some("Gradle build folder") }
+        else if name == ".gradle" && next_to(&GRADLE) { Some("Gradle cache") }
+        else if name == "_build" && next_to(&["mix.exs"]) { Some("Elixir build folder") }
+        else if matches!(name.as_str(), ".stack-work" | "dist-newstyle") { Some("Haskell build folder") }
+        else if matches!(name.as_str(), "zig-cache" | ".zig-cache" | "zig-out") && next_to(&["build.zig"]) { Some("Zig build folder") }
         else { None };
     if own.artifact.is_some() {
         env.artifact = true;
@@ -331,6 +348,19 @@ impl Scan {
         }
         let mut out = Vec::new();
         go(&self.root, self.root.name.clone(), min, &mut out);
+        out
+    }
+
+    /// Folders called `name` below `under`, with their sizes.
+    pub fn named(&self, under: &str, name: &str) -> Vec<(String, u64)> {
+        fn go(d: &Dir, path: String, name: &str, out: &mut Vec<(String, u64)>) {
+            for c in &d.children {
+                let p = format!("{path}/{}", c.name);
+                if c.name == name { out.push((p, c.size)) } else { go(c, p, name, out) }
+            }
+        }
+        let mut out = Vec::new();
+        if let Some(d) = self.dir(under) { go(d, under.trim_end_matches('/').to_string(), name, &mut out) }
         out
     }
 

@@ -1,21 +1,24 @@
 mod clean;
 mod db;
+mod drives;
 mod health;
 mod mac;
 mod photo;
 mod scan;
+mod update;
 mod watch;
 #[cfg(test)]
 mod tests;
 
 use rusqlite::Connection;
 use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Mutex, RwLock};
 use std::time::Duration;
-use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -30,7 +33,12 @@ struct Core {
     scanning: AtomicBool,
     progress: scan::Progress,
     groups: Mutex<Vec<Vec<String>>>,
-    today: MenuItem<tauri::Wry>,
+    /// Scans of external drives, by mount point. Kept only while Diskly runs.
+    drives: Mutex<HashMap<String, scan::Scan>>,
+    /// iCloud Drive files last listed as safe to remove the download of.
+    cloud: Mutex<HashSet<String>>,
+    quick_look: Mutex<Option<std::process::Child>>,
+    update: Mutex<Option<update::Update>>,
     /// Started by the first scan, so nothing is watched before the user asks for one.
     watch: Mutex<Option<watch::Watch>>,
     /// When the last full scan ran and whether it had Full Disk Access.
@@ -113,8 +121,100 @@ fn take_reading(app: &AppHandle) {
     };
     let delta = start.map(|(u, _)| (total - free) as i64 - u as i64).unwrap_or(0);
     let text = format!("Today: {}{}", if delta < 0 { "−" } else { "+" }, gb(delta.unsigned_abs()));
-    let _ = core.today.set_text(text);
-    if let Some(t) = app.tray_by_id("main") { let _ = t.set_title(Some(format!("{:.0} GB", free as f64 / 1e9))); }
+    let days = {
+        let db = core.db.lock().unwrap();
+        for d in drives::list() { let _ = db::add_drive_reading(&db, &d.id, &d.name, now(), d.total - d.free, d.total); }
+        db::days(&db).unwrap_or_default()
+    };
+    if let Some(t) = app.tray_by_id("main") {
+        let _ = t.set_title(Some(format!("{:.0} GB", free as f64 / 1e9)));
+        if let Ok(m) = tray_menu(app, &text, &days) { let _ = t.set_menu(Some(m)); }
+    }
+}
+
+/// "Last 7 days ▂▃▃▅▆▇█ +3.2 GB", and one line per day for the submenu.
+fn week(days: &[db::Day]) -> (String, Vec<String>) {
+    let d: Vec<&db::Day> = days.iter().rev().take(7).rev().collect();
+    if d.len() < 2 { return ("Last 7 days: history starts today".into(), vec![]) }
+    let (lo, hi) = (d.iter().map(|x| x.used).min().unwrap(), d.iter().map(|x| x.used).max().unwrap());
+    const B: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    let spark: String = d.iter().map(|x| B[if hi == lo { 3 } else { ((x.used - lo) * 7 / (hi - lo)) as usize }]).collect();
+    let change = d.last().unwrap().used as i64 - d[0].used as i64;
+    let label = |s: &str| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").map(|t| t.format("%a %-d %b").to_string()).unwrap_or_else(|_| s.into());
+    (format!("Last {} days  {spark}  {}{}", d.len(), if change < 0 { "−" } else { "+" }, gb(change.unsigned_abs())),
+     d.iter().rev().map(|x| format!("{}    {} used · {} free", label(&x.day), gb(x.used), gb(x.free))).collect())
+}
+
+fn tray_menu(h: &AppHandle, today: &str, days: &[db::Day]) -> tauri::Result<Menu<tauri::Wry>> {
+    let (line, lines) = week(days);
+    let off = |id: &str, t: &str| MenuItem::with_id(h, id, t, false, None::<&str>);
+    let each: Vec<MenuItem<tauri::Wry>> = lines.iter().enumerate().map(|(i, l)| off(&format!("day{i}"), l)).collect::<tauri::Result<_>>()?;
+    let each: Vec<&dyn tauri::menu::IsMenuItem<tauri::Wry>> = each.iter().map(|m| m as &dyn tauri::menu::IsMenuItem<tauri::Wry>).collect();
+    let week = Submenu::with_id_and_items(h, "week", line, !each.is_empty(), &each)?;
+    Menu::with_items(h, &[&off("today", today)?, &week, &PredefinedMenuItem::separator(h)?,
+        &MenuItem::with_id(h, "open", "Open Diskly", true, None::<&str>)?,
+        &MenuItem::with_id(h, "scan", "Scan now", true, None::<&str>)?,
+        &PredefinedMenuItem::separator(h)?,
+        &MenuItem::with_id(h, "hide", "Hide from menu bar", true, None::<&str>)?,
+        &MenuItem::with_id(h, "quit", "Quit Diskly", true, None::<&str>)?])
+}
+
+/// Moves safe caches to the Trash on the chosen schedule, and erases them a week later if asked.
+fn auto_clean(app: &AppHandle) {
+    let core = app.state::<Core>();
+    let (s, last) = { let db = core.db.lock().unwrap(); (db::settings(&db), db::get(&db, "auto_cleaned").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0)) };
+    if s.auto_clean_days > 0 && now() - last >= s.auto_clean_days * 86400 && core.scan.read().unwrap().is_some() {
+        let (fda, running) = (scan::has_full_disk_access(&core.home), clean::running_apps());
+        let items: Vec<_> = core.with_scan(|sc| Ok(clean::items(sc, &core.home, fda, &s.exclude, true))).unwrap_or_default()
+            .into_iter().filter(|i| clean::auto_ok(i, &running)).collect();
+        let (mut n, mut freed) = (0, 0);
+        for i in items {
+            let p = Path::new(&i.path);
+            if clean::refusal(p, &core.home, &s.exclude).is_some() { continue }
+            if let Ok((place, ino)) = clean::to_trash(p) {
+                let _ = db::log_cleanup(&core.db.lock().unwrap(), now(), &i.path, i.size, db::AUTO, Some((&place.to_string_lossy(), ino)));
+                if let Some(sc) = core.scan.write().unwrap().as_mut() { sc.forget(&i.path, i.size) }
+                n += 1;
+                freed += i.size;
+            }
+        }
+        let _ = db::set(&core.db.lock().unwrap(), "auto_cleaned", &now().to_string());
+        if n > 0 {
+            let _ = mac::notify("Diskly cleaned up", &format!("{} of caches and logs moved to the Trash{}.", gb(freed), if s.auto_erase { ". They're erased in a week" } else { "" }));
+            let _ = app.emit("scanned", ());
+        }
+    }
+    if s.auto_erase {
+        let old = db::auto_trashed(&core.db.lock().unwrap(), now() - 7 * 86400).unwrap_or_default();
+        for (id, place, ino) in old {
+            let p = Path::new(&place);
+            let in_trash = place.contains("/.Trash/") || place.contains("/.Trashes/");
+            let same = std::fs::symlink_metadata(p).map(|m| { use std::os::unix::fs::MetadataExt; m.ino() == ino }).unwrap_or(false);
+            if !in_trash || !same { continue }
+            let gone = if p.is_dir() && !p.is_symlink() { std::fs::remove_dir_all(p) } else { std::fs::remove_file(p) };
+            if gone.is_ok() { let _ = db::mark_erased(&core.db.lock().unwrap(), id); }
+        }
+    }
+}
+
+/// Weekly, if allowed: asks GitHub for a newer version, and says so once per version.
+fn check_for_update(app: &AppHandle) {
+    let core = app.state::<Core>();
+    let due = {
+        let db = core.db.lock().unwrap();
+        db::settings(&db).updates && db::get(&db, "update_checked").and_then(|v| v.parse::<i64>().ok()).is_none_or(|t| now() - t > 7 * 86400)
+    };
+    if !due { return }
+    let found = update::check();
+    let db = core.db.lock().unwrap();
+    let _ = db::set(&db, "update_checked", &now().to_string());
+    if let Ok(Some(u)) = found {
+        if db::get(&db, "update_told").as_deref() != Some(&u.version) {
+            let _ = db::set(&db, "update_told", &u.version);
+            let _ = mac::notify("Diskly update", &format!("Diskly {} is available. Open Diskly to install it.", u.version));
+        }
+        *core.update.lock().unwrap() = Some(u);
+    }
 }
 
 fn alerts(app: &AppHandle) {
@@ -163,6 +263,8 @@ fn background(app: AppHandle) {
             db::snapshots(&db).ok().and_then(|s| s.last().map(|s| hours > 0 && now() - s.ts >= hours * 3600)).unwrap_or(false)
         };
         if due { let _ = do_scan(&app, false); }
+        auto_clean(&app);
+        check_for_update(&app);
         std::thread::sleep(Duration::from_secs(60));
     }
 }
@@ -178,7 +280,13 @@ fn progress(c: State<Core>) -> Value {
 }
 
 #[tauri::command(async)]
-fn overview(c: State<Core>) -> Res<Value> { overview_of(&c.home, &c.db, c.scan.read().unwrap().as_ref()) }
+fn overview(c: State<Core>) -> Res<Value> {
+    let mut v = overview_of(&c.home, &c.db, c.scan.read().unwrap().as_ref())?;
+    v["version"] = json!(env!("CARGO_PKG_VERSION"));
+    v["update"] = json!(*c.update.lock().unwrap());
+    v["drive_scans"] = json!(c.drives.lock().unwrap().keys().collect::<Vec<_>>());
+    Ok(v)
+}
 
 fn overview_of(home: &Path, db: &Mutex<Connection>, scan: Option<&scan::Scan>) -> Res<Value> {
     let (total, free) = health::space();
@@ -208,7 +316,10 @@ fn overview_of(home: &Path, db: &Mutex<Connection>, scan: Option<&scan::Scan>) -
 fn changes(c: State<Core>, a: i64, b: i64) -> Res<Vec<db::Change>> { db::changes(&c.db.lock().unwrap(), a, b).map_err(err) }
 
 #[tauri::command(async)]
-fn folder(c: State<Core>, path: String) -> Res<Value> { c.with_scan(|s| folder_of(s, &path)) }
+fn folder(c: State<Core>, path: String) -> Res<Value> {
+    if let Some(s) = c.drives.lock().unwrap().iter().find(|(r, _)| path == **r || path.starts_with(&format!("{r}/"))).map(|x| x.1) { return folder_of(s, &path) }
+    c.with_scan(|s| folder_of(s, &path))
+}
 
 fn folder_of(s: &scan::Scan, path: &str) -> Res<Value> {
     let d = s.dir(path).ok_or("That folder isn't in the last scan.")?;
@@ -273,7 +384,139 @@ fn put_back(app: AppHandle, c: State<Core>, id: i64) -> Res<()> {
 }
 
 #[tauri::command(async)]
-fn pick_folder(app: AppHandle) -> Res<Option<String>> { mac::pick_folder(&app) }
+fn pick_folder(app: AppHandle) -> Res<Option<String>> { mac::pick_folder(&app, "Protect", "Choose a folder Diskly should never clean.", None) }
+#[tauri::command(async)]
+fn pick_destination(app: AppHandle) -> Res<Option<String>> { mac::pick_folder(&app, "Move here", "Choose a folder on another drive.", Some("/Volumes")) }
+
+#[tauri::command(async)]
+fn projects(c: State<Core>) -> Res<Vec<clean::Project>> { let ex = c.exclude(); c.with_scan(|s| Ok(clean::projects(s, &c.home, &ex))) }
+
+#[tauri::command(async)]
+fn icloud(c: State<Core>) -> Res<Value> {
+    let roots = ["Library/Mobile Documents", "Desktop", "Documents"].map(|r| c.home.join(r));
+    let files: Vec<scan::FileInfo> = c.with_scan(|s| Ok(s.files.iter().filter(|f| roots.iter().any(|r| Path::new(&f.path).starts_with(r))).cloned().collect()))?;
+    use rayon::prelude::*;
+    let ready: Vec<scan::FileInfo> = files.into_par_iter().filter(|f| mac::icloud_ready(Path::new(&f.path))).collect();
+    *c.cloud.lock().unwrap() = ready.iter().map(|f| f.path.clone()).collect();
+    Ok(json!({ "files": ready, "full_access": scan::has_full_disk_access(&c.home) }))
+}
+
+#[tauri::command(async)]
+fn evict(app: AppHandle, c: State<Core>, paths: Vec<String>) -> Res<Value> {
+    let (mut done, mut size, mut failed) = (0, 0, Vec::new());
+    for p in paths {
+        if !c.cloud.lock().unwrap().contains(&p) { failed.push(format!("{p}: not in the list of iCloud files")); continue }
+        let path = Path::new(&p);
+        let bytes = c.with_scan(|s| Ok(s.size_of(path))).unwrap_or(0);
+        if !mac::icloud_ready(path) { failed.push(format!("{p}: no longer fully uploaded")); continue }
+        match mac::evict(path) {
+            Ok(()) => {
+                let _ = db::log_cleanup(&c.db.lock().unwrap(), now(), &p, bytes, "Download removed (kept in iCloud)", None);
+                if let Some(s) = c.scan.write().unwrap().as_mut() { s.forget(&p, bytes) }
+                c.cloud.lock().unwrap().remove(&p);
+                done += 1;
+                size += bytes;
+            }
+            Err(e) => failed.push(format!("{p}: {e}")),
+        }
+    }
+    take_reading(&app);
+    Ok(json!({ "done": done, "size": size, "failed": failed }))
+}
+
+#[tauri::command(async)]
+fn drives(c: State<Core>) -> Res<Value> {
+    let list = drives::list();
+    let scanned: HashSet<String> = c.drives.lock().unwrap().keys().cloned().collect();
+    let db = c.db.lock().unwrap();
+    let ids: HashSet<&str> = list.iter().map(|d| d.id.as_str()).collect();
+    let known: Vec<Value> = db::known_drives(&db).map_err(err)?.into_iter().filter(|k| !ids.contains(k.0.as_str()))
+        .map(|(id, name, ts, used, total)| json!({ "id": id, "name": name, "ts": ts, "used": used, "total": total, "days": db::drive_days(&db, &id).unwrap_or_default() })).collect();
+    let connected: Vec<Value> = list.into_iter().map(|d| json!({ "days": db::drive_days(&db, &d.id).unwrap_or_default(), "scanned": scanned.contains(&d.path), "drive": d })).collect();
+    Ok(json!({ "connected": connected, "known": known }))
+}
+
+#[tauri::command(async)]
+fn scan_drive(app: AppHandle, c: State<Core>, path: String) -> Res<()> {
+    if !drives::list().iter().any(|d| d.path == path) { return Err("That drive isn't connected.".into()) }
+    if c.scanning.swap(true, SeqCst) { return Err("A scan is already running.".into()) }
+    c.progress.files.store(0, SeqCst);
+    c.progress.bytes.store(0, SeqCst);
+    let r = scan::scan_volume(Path::new(&path), &c.progress);
+    c.scanning.store(false, SeqCst);
+    c.drives.lock().unwrap().insert(path, r?);
+    take_reading(&app);
+    let _ = app.emit("scanned", ());
+    Ok(())
+}
+
+/// Copies each item to another drive, checks the copy, then moves the original to the Trash.
+#[tauri::command(async)]
+fn move_to_drive(app: AppHandle, c: State<Core>, paths: Vec<String>, dest: String) -> Res<Value> {
+    let ex = c.exclude();
+    let (mut moved, mut size, mut failed) = (Vec::new(), 0, Vec::new());
+    for p in paths {
+        let path = Path::new(&p);
+        if let Some(why) = clean::refusal(path, &c.home, &ex) { failed.push(why); continue }
+        if p.ends_with(".app") && clean::is_running(path) { failed.push(format!("{p}: quit the app first")); continue }
+        let bytes = c.with_scan(|s| Ok(s.size_of(path))).unwrap_or(0);
+        let copy = match drives::copy_checked(path, Path::new(&dest)) { Ok(t) => t, Err(e) => { failed.push(format!("{p}: {e}")); continue } };
+        match clean::to_trash(path) {
+            Ok((place, ino)) => {
+                let _ = db::log_cleanup(&c.db.lock().unwrap(), now(), &p, bytes, &format!("Copied to {}, original moved to Trash", copy.display()), Some((&place.to_string_lossy(), ino)));
+                if let Some(s) = c.scan.write().unwrap().as_mut() { s.forget(&p, bytes) }
+                size += bytes;
+                moved.push(p);
+            }
+            Err(e) => failed.push(format!("Copied to {}, but the original couldn't go to the Trash: {e}", copy.display())),
+        }
+    }
+    take_reading(&app);
+    Ok(json!({ "moved": moved, "size": size, "failed": failed }))
+}
+
+#[tauri::command]
+fn quick_look(c: State<Core>, path: String) -> Res<()> {
+    let p = Path::new(&path);
+    if !p.is_absolute() || std::fs::symlink_metadata(p).is_err() { return Err("It's no longer there.".into()) }
+    let mut ql = c.quick_look.lock().unwrap();
+    if let Some(mut old) = ql.take() { let _ = old.kill(); let _ = old.wait(); }
+    *ql = Some(Command::new("/usr/bin/qlmanage").arg("-p").arg(p).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(err)?);
+    Ok(())
+}
+
+#[tauri::command(async)]
+fn save_file(app: AppHandle, name: String, text: String) -> Res<Option<String>> { mac::save_file(&app, name, text.into_bytes()) }
+#[tauri::command]
+fn print_page(app: AppHandle) -> Res<()> { app.get_webview_window("main").ok_or("No window")?.print().map_err(err) }
+#[tauri::command(async)]
+fn finish_tour(c: State<Core>) -> Res<()> {
+    let db = c.db.lock().unwrap();
+    db::set(&db, "settings", &json!(db::Settings { toured: true, ..db::settings(&db) }).to_string()).map_err(err)
+}
+
+#[tauri::command(async)]
+fn check_update(c: State<Core>) -> Res<Option<update::Update>> {
+    let u = update::check()?;
+    *c.update.lock().unwrap() = u.clone();
+    Ok(u)
+}
+#[tauri::command(async)]
+fn install_update(app: AppHandle, c: State<Core>) -> Res<()> {
+    let u = c.update.lock().unwrap().clone().ok_or("Check for updates first.")?;
+    let b = bundle().ok_or("Updates need the packaged Diskly.app.")?;
+    update::install(&u, &b)?;
+    // Starts the new copy once this one has quit, so the two never run together.
+    Command::new("/bin/sh").args(["-c", "while kill -0 \"$0\" 2>/dev/null; do sleep 0.2; done; /usr/bin/open \"$1\"", &std::process::id().to_string(), &b.to_string_lossy()])
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(err)?;
+    app.exit(0);
+    Ok(())
+}
+#[tauri::command(async)]
+fn open_release(c: State<Core>) -> Res<()> {
+    let page = c.update.lock().unwrap().as_ref().map(|u| u.page.clone()).filter(|p| !p.is_empty()).unwrap_or(format!("https://github.com/{}/releases", update::REPO));
+    Command::new("/usr/bin/open").arg(page).status().map(|_| ()).map_err(err)
+}
 #[tauri::command(async)]
 fn test_notification() -> Res<()> { mac::notify("Diskly", "Notifications are working.") }
 
@@ -421,13 +664,7 @@ fn main() {
     tauri::Builder::default()
         .setup(move |app| {
             let h = app.handle();
-            let today = MenuItem::with_id(h, "today", "Today: …", false, None::<&str>)?;
-            let menu = Menu::with_items(h, &[&today, &PredefinedMenuItem::separator(h)?,
-                &MenuItem::with_id(h, "open", "Open Diskly", true, None::<&str>)?,
-                &MenuItem::with_id(h, "scan", "Scan now", true, None::<&str>)?,
-                &PredefinedMenuItem::separator(h)?,
-                &MenuItem::with_id(h, "hide", "Hide from menu bar", true, None::<&str>)?,
-                &MenuItem::with_id(h, "quit", "Quit Diskly", true, None::<&str>)?])?;
+            let menu = tray_menu(h, "Today: …", &db::days(&conn).unwrap_or_default())?;
             TrayIconBuilder::with_id("main").icon_templated(tauri::include_image!("icons/tray.png")).menu(&menu)
                 .on_menu_event(|app, e| match e.id.as_ref() {
                     "open" => show(app),
@@ -437,7 +674,7 @@ fn main() {
                     _ => {}
                 }).build(app)?;
             let menu_bar = db::settings(&conn).menu_bar;
-            app.manage(Core { home, db: Mutex::new(conn), scan: RwLock::new(None), scanning: AtomicBool::new(false), progress: Default::default(), groups: Default::default(), today, watch: Mutex::new(None), full: Mutex::new(None) });
+            app.manage(Core { home, db: Mutex::new(conn), scan: RwLock::new(None), scanning: AtomicBool::new(false), progress: Default::default(), groups: Default::default(), drives: Default::default(), cloud: Default::default(), quick_look: Default::default(), update: Default::default(), watch: Mutex::new(None), full: Mutex::new(None) });
             if !menu_bar { show_in_menu_bar(h, false) }
             mac::setup_notifications();
             if std::env::args().any(|a| a == "--hidden") { if let Some(w) = app.get_webview_window("main") { let _ = w.hide(); } }
@@ -447,7 +684,8 @@ fn main() {
         })
         .on_window_event(|w, e| if let tauri::WindowEvent::CloseRequested { api, .. } = e { api.prevent_close(); let _ = w.hide(); })
         .invoke_handler(tauri::generate_handler![scan_now, progress, overview, changes, folder, large_files, cleanable, tools, run_tool,
-            duplicates, similar_photos, apps, app_icon, leftovers, move_to_trash, empty_trash, ssd_health, cleanups, get_settings, save_settings, cache_growth, docker_volumes, thumbnail, put_back, pick_folder, test_notification, reveal, open_privacy])
+            duplicates, similar_photos, apps, app_icon, leftovers, move_to_trash, empty_trash, ssd_health, cleanups, get_settings, save_settings, cache_growth, docker_volumes, thumbnail, put_back, pick_folder, test_notification, reveal, open_privacy,
+            pick_destination, projects, icloud, evict, drives, scan_drive, move_to_drive, quick_look, save_file, print_page, finish_tour, check_update, install_update, open_release])
         .build(tauri::generate_context!())
         .expect("start Diskly")
         .run(|app, e| if let tauri::RunEvent::Reopen { .. } = e { show(app) });

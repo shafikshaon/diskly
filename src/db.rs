@@ -18,9 +18,15 @@ pub struct Settings {
     pub weekly: bool,
     pub menu_bar: bool,
     pub exclude: Vec<String>,
+    /// Days between automatic cleanings; 0 is off.
+    pub auto_clean_days: i64,
+    /// Erase automatically cleaned items from the Trash after a week.
+    pub auto_erase: bool,
+    pub updates: bool,
+    pub toured: bool,
 }
 impl Default for Settings {
-    fn default() -> Self { Settings { scan_hours: 24, alert_gb: 10.0, alerts: true, weekly: true, menu_bar: true, exclude: vec![] } }
+    fn default() -> Self { Settings { scan_hours: 24, alert_gb: 10.0, alerts: true, weekly: true, menu_bar: true, exclude: vec![], auto_clean_days: 0, auto_erase: false, updates: true, toured: false } }
 }
 
 #[derive(Serialize, Clone)]
@@ -45,7 +51,8 @@ pub fn open(path: &Path) -> Result<Connection> {
          CREATE TABLE IF NOT EXISTS sizes(snap INTEGER REFERENCES snapshots(id) ON DELETE CASCADE, path INTEGER REFERENCES paths(id), size INTEGER, PRIMARY KEY(snap, path)) WITHOUT ROWID;
          CREATE TABLE IF NOT EXISTS readings(ts INTEGER PRIMARY KEY, used INTEGER, total INTEGER, written INTEGER);
          CREATE TABLE IF NOT EXISTS cleanups(id INTEGER PRIMARY KEY, ts INTEGER, path TEXT, size INTEGER, action TEXT);
-         CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);")?;
+         CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
+         CREATE TABLE IF NOT EXISTS drive_readings(drive TEXT, ts INTEGER, name TEXT, used INTEGER, total INTEGER, PRIMARY KEY(drive, ts)) WITHOUT ROWID;")?;
     // Added in 0.2: where a removed item went, so it can be put back.
     if c.prepare("SELECT trashed FROM cleanups LIMIT 0").is_err() {
         c.execute_batch("ALTER TABLE cleanups ADD COLUMN trashed TEXT; ALTER TABLE cleanups ADD COLUMN ino INTEGER;")?;
@@ -99,6 +106,7 @@ fn prune(c: &Connection, now: i64) -> Result<()> {
         c.execute("DELETE FROM snapshots WHERE id=?", [s.id])?;
     }
     c.execute("DELETE FROM paths WHERE id NOT IN (SELECT path FROM sizes)", [])?;
+    c.execute("DELETE FROM drive_readings WHERE ts < ?1 AND (drive, ts) NOT IN (SELECT drive, max(ts) FROM drive_readings GROUP BY drive, date(ts,'unixepoch','localtime'))", [now - 7 * 86400])?;
     c.execute("DELETE FROM readings WHERE ts < ? AND ts NOT IN (SELECT max(ts) FROM readings GROUP BY date(ts,'unixepoch','localtime'))", [now - 7 * 86400])?;
     c.execute_batch("PRAGMA incremental_vacuum;")
 }
@@ -198,5 +206,27 @@ pub fn trashed(c: &Connection, id: i64) -> Option<(String, String, u64)> {
 }
 pub fn mark_restored(c: &Connection, id: i64) -> Result<()> {
     c.execute("UPDATE cleanups SET action='Put back', trashed=NULL WHERE id=?", [id]).map(|_| ())
+}
+pub fn add_drive_reading(c: &Connection, drive: &str, name: &str, ts: i64, used: u64, total: u64) -> Result<()> {
+    c.execute("INSERT OR REPLACE INTO drive_readings VALUES(?,?,?,?,?)", params![drive, ts, name, used as i64, total as i64]).map(|_| ())
+}
+/// One row per day for a drive, from its last reading that day.
+pub fn drive_days(c: &Connection, drive: &str) -> Result<Vec<Day>> {
+    c.prepare("SELECT date(ts,'unixepoch','localtime') d, used, total, max(ts) FROM drive_readings WHERE drive=? GROUP BY d ORDER BY d")?
+        .query_map([drive], |r| { let (used, total): (i64, i64) = (r.get(1)?, r.get(2)?); Ok(Day { day: r.get(0)?, used: used as u64, free: (total - used).max(0) as u64, written: None }) })?.collect()
+}
+/// Drives seen before: id, name, last seen, used, total.
+pub fn known_drives(c: &Connection) -> Result<Vec<(String, String, i64, u64, u64)>> {
+    c.prepare("SELECT drive, name, max(ts), used, total FROM drive_readings GROUP BY drive ORDER BY 3 DESC")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? as u64, r.get::<_, i64>(4)? as u64)))?.collect()
+}
+pub const AUTO: &str = "Moved to Trash (automatic)";
+/// Automatically cleaned items still in the Trash since before `ts`: id, path in the Trash, inode.
+pub fn auto_trashed(c: &Connection, ts: i64) -> Result<Vec<(i64, String, u64)>> {
+    c.prepare("SELECT id, trashed, ino FROM cleanups WHERE action=? AND trashed IS NOT NULL AND ts < ?")?
+        .query_map(params![AUTO, ts], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? as u64)))?.collect()
+}
+pub fn mark_erased(c: &Connection, id: i64) -> Result<()> {
+    c.execute("UPDATE cleanups SET action='Erased from Trash (automatic)', trashed=NULL WHERE id=?", [id]).map(|_| ())
 }
 pub fn trash_emptied(c: &Connection) -> Result<()> { c.execute("UPDATE cleanups SET trashed=NULL", []).map(|_| ()) }

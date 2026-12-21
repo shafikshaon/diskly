@@ -1,4 +1,4 @@
-use crate::{clean, db, photo, scan};
+use crate::{clean, db, drives, photo, scan, update};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -157,14 +157,17 @@ fn whole_flow_on_a_made_up_home() {
     let (_t, h) = home();
     for (p, kb) in [("Library/Caches/Google/Chrome/data", 5200), ("Library/Caches/com.example.notes/blob", 2400), ("Library/Caches/Homebrew/pkg.tar", 3900), ("Library/Caches/CloudKit/db", 900),
         ("Library/Caches/com.apple.helpd/x", 700), ("Library/Logs/Example/app.log", 1300), (".npm/_cacache/content", 2800), (".cache/huggingface/model.bin", 6100), ("Projects/shop/node_modules/lib/index.js", 4300),
-        ("Downloads/Example Installer.dmg", 5600), ("Library/Application Support/Example/Code Cache/js", 1700), ("Library/Application Support/Example/state.db", 800), ("Library/Preferences/com.example.app.plist", 4),
+        ("Downloads/Example Installer.dmg", 5600), ("Downloads/Other Tool 2.dmg", 1200), ("Applications/Example.app/Contents/MacOS/example", 30), ("Projects/shop/package.json", 1), ("Library/Application Support/Example/Code Cache/js", 1700), ("Library/Application Support/Example/state.db", 800), ("Library/Preferences/com.example.app.plist", 4),
         ("Movies/Trip <b>2026</b>.mov", 12000), ("Documents/Report.pdf", 2100), ("Documents/Report copy.pdf", 2100), ("Music/Song.m4a", 3300), ("Pictures/Beach.jpg", 2700)] { file(&h.join(p), kb * 1000, (kb % 251) as u8) }
     let s = scan(&h);
     let items = clean::items(&s, &h, false, &[], false);
     let find = |n: &str| items.iter().find(|i| i.name == n).unwrap_or_else(|| panic!("{n} missing"));
     assert_eq!((find("Google").safety, find("CloudKit").safety, find("huggingface").safety), ("safe", "keep", "review"));
-    assert_eq!(find("shop – node_modules").group, "Project files");
-    assert_eq!(find("Example Installer.dmg").group, "Installers");
+    assert!(!items.iter().any(|i| i.path.ends_with("node_modules")), "build folders belong on the Old projects page");
+    assert_eq!((find("Example Installer.dmg").group, find("Example Installer.dmg").safety), ("Installers", "safe"));
+    assert_eq!(find("Other Tool 2.dmg").safety, "review");
+    let projects = clean::projects(&s, &h, &[]);
+    assert_eq!(projects.len(), 1);
     let left = clean::leftovers(&s, &h, "/Applications/Example.app", "com.example.app", &[]);
     assert_eq!(left.iter().filter(|l| l.safety == "safe").count(), 1);
     assert_eq!(left.iter().filter(|l| l.safety == "review").count(), 2); // support and log folders, by name
@@ -190,6 +193,7 @@ fn whole_flow_on_a_made_up_home() {
     let mut o = crate::overview_of(&h, &db, Some(&s)).unwrap();
     o["top"] = serde_json::json!(s.root.children.iter().take(6).map(|d| serde_json::json!({ "path": h.join(&d.name), "size": d.size })).collect::<Vec<_>>());
     for s in o["snapshots"].as_array_mut().unwrap() { s["cats"] = serde_json::json!([14e9 as u64, 11e9 as u64, 6e9 as u64, 9e9 as u64, 2e9 as u64, 3e9 as u64, 5e9 as u64, 4e9 as u64]); }
+    o["version"] = serde_json::json!(env!("CARGO_PKG_VERSION"));
     let at = |p: &str| h.join(p).to_string_lossy().into_owned();
     let dump = serde_json::json!({
         "overview": o, "folder": crate::folder_of(&s, h.to_str().unwrap()).unwrap(), "cleanable": { "items": items, "trash": 48_000_000 }, "duplicates": dups, "cache_growth": growth, "thumb": thumb, "similar_photos": [{ "waste": 5_400_000, "files": [shot("Pictures/Beach.jpg", 4_200_000), shot("Pictures/Beach edited.heic", 2_900_000), shot("Downloads/IMG_2041.jpg", 2_500_000)] }], "docker_volumes": [clean::Volume { name: "shop_postgres".into(), size: "1.2GB".into(), used: true }], "large_files": files, "leftovers": left,
@@ -198,7 +202,15 @@ fn whole_flow_on_a_made_up_home() {
         "changes": [db::Change { path: at("Movies"), before: None, after: Some(3_100_000_000), delta: 3_100_000_000 }, db::Change { path: at("Library/Developer"), before: Some(8_200_000_000), after: Some(9_400_000_000), delta: 1_200_000_000 }, db::Change { path: at("Downloads"), before: Some(6_000_000_000), after: Some(4_100_000_000), delta: -1_900_000_000 }],
         "ssd_health": { "health": crate::health::Health { status: Some("Verified".into()), wear: Some(7), spare: Some(100), celsius: Some(30), written: Some(160_000_000_000_000), read: Some(380_000_000_000_000), hours: Some(4700), cycles: Some(1400), unsafe_shutdowns: Some(110), media_errors: Some(0) }, "days": days, "written_today": 12_000_000_000u64 },
         "cleanups": [{ "ts": now, "path": at("Library/Caches/Google"), "size": 5_200_000, "action": "Moved to Trash", "id": 1, "can_restore": true }, { "ts": now - 9000, "path": at("Library/Logs/Example"), "size": 1_300_000, "action": "Put back", "id": 2, "can_restore": false }],
-        "get_settings": { "scan_hours": 24, "alert_gb": 10.0, "alerts": true, "weekly": true, "menu_bar": true, "exclude": [at("Documents/Tax")], "login": false, "full_access": false, "data": at("Library/Application Support/app.diskly.mac") },
+        "get_settings": { "scan_hours": 24, "alert_gb": 10.0, "alerts": true, "weekly": true, "menu_bar": true, "exclude": [at("Documents/Tax")], "login": false, "full_access": false, "data": at("Library/Application Support/app.diskly.mac"), "auto_clean_days": 7, "auto_erase": false, "updates": true, "toured": true },
+        "projects": [clean::Project { path: at("Projects/shop/node_modules"), project: at("Projects/shop"), kind: "node_modules", size: 412_000_000, touched: now - 200 * 86400, blocked: None },
+            clean::Project { path: at("Projects/engine/target"), project: at("Projects/engine"), kind: "Rust build folder", size: 4_100_000_000, touched: now - 3 * 86400, blocked: None },
+            clean::Project { path: at("Code/old-app/Pods"), project: at("Code/old-app"), kind: "CocoaPods", size: 690_000_000, touched: now - 400 * 86400, blocked: None }],
+        "icloud": { "full_access": false, "files": [{ "path": at("Library/Mobile Documents/com~apple~CloudDocs/Videos/Wedding.mov"), "size": 3_800_000_000u64, "modified": now - 300 * 86400, "used": now - 280 * 86400, "kind": "managed" },
+            { "path": at("Documents/Scans/Archive 2024.pdf"), "size": 240_000_000, "modified": now - 90 * 86400, "used": now - 60 * 86400, "kind": "Documents" }] },
+        "drives": { "connected": [{ "drive": drives::Drive { name: "Backup SSD".into(), path: "/Volumes/Backup SSD".into(), id: "A1".into(), total: 1_000_000_000_000, free: 610_000_000_000, bus: "USB".into(), writable: true }, "days": days.iter().map(|d| db::Day { day: d.day.clone(), used: d.used * 4, free: 1_000_000_000_000 - d.used * 4, written: None }).collect::<Vec<_>>(), "scanned": true }],
+            "known": [{ "id": "B2", "name": "Camera card", "ts": now - 40 * 86400, "used": 21_000_000_000u64, "total": 64_000_000_000u64, "days": [] }] },
+        "check_update": { "version": "0.6.0", "notes": "Faster scans.", "page": "https://github.com/shafikshaon/diskly/releases/tag/v0.6.0", "dmg": null },
     });
     fs::write(out, dump.to_string()).unwrap();
 }
@@ -325,6 +337,127 @@ fn settings_saved_before_the_menu_bar_option_still_load() {
     assert!(s.menu_bar && s.scan_hours == 6 && s.exclude == ["/x"]);
 }
 
+fn touch(p: &Path, stamp: &str) { assert!(std::process::Command::new("/usr/bin/touch").args(["-h", "-t", stamp]).arg(p).status().unwrap().success()) }
+
+#[test]
+fn build_folders_are_found_with_when_the_project_changed() {
+    let (_t, h) = home();
+    for (p, kb) in [("Code/web/node_modules/x/i.js", 1500), ("Code/web/.next/cache/a", 1200), ("Code/web/package.json", 1), ("Code/ios/.build/debug/a.o", 1300), ("Code/ios/Package.swift", 1),
+        ("Code/droid/app/build/out.apk", 2000), ("Code/droid/app/build.gradle", 1), ("Code/notes/build/readme.txt", 2000), ("Code/rs/target/debug/bin", 1800), ("Code/rs/target/CACHEDIR.TAG", 1),
+        ("Code/py/.venv/lib/x.so", 1100), ("Code/py/.venv/pyvenv.cfg", 1), ("Library/Caches/x/node_modules/a", 1500)] { file(&h.join(p), kb * 1000, 3) }
+    touch(&h.join("Code/web/package.json"), "202001020304");
+    touch(&h.join("Code/web"), "202001020304");
+    let s = scan(&h);
+    let mut got: Vec<(String, &str)> = clean::projects(&s, &h, &[]).iter().map(|p| (p.path.strip_prefix(&format!("{}/", h.display())).unwrap().to_string(), p.kind)).collect();
+    got.sort();
+    assert_eq!(got, [("Code/droid/app/build".to_string(), "Gradle build folder"), ("Code/ios/.build".into(), "Swift build folder"), ("Code/py/.venv".into(), "Python environment"),
+        ("Code/rs/target".into(), "Rust build folder"), ("Code/web/.next".into(), "JavaScript build cache"), ("Code/web/node_modules".into(), "node_modules")]);
+    let web = clean::projects(&s, &h, &[]).into_iter().find(|p| p.path.ends_with("web/node_modules")).unwrap();
+    // The other build folder in the same project doesn't count as a change.
+    assert_eq!(db::day(web.touched), "2020-01-02");
+}
+
+#[test]
+fn installers_are_matched_to_installed_apps() {
+    let apps = ["Firefox", "Google Chrome", "Arc", "Docker", "Visual Studio Code", "Go"].map(String::from);
+    for (f, want) in [("Firefox 121.0.dmg", Some("Firefox")), ("googlechrome.dmg", Some("Google Chrome")), ("Docker-arm64.dmg", Some("Docker")), ("Install Firefox.pkg", Some("Firefox")),
+        ("archive.dmg", None), ("Arc-latest.dmg", Some("Arc")), ("Gopher.dmg", None), ("random.pkg", None)] {
+        assert_eq!(clean::installer_for(f, &apps).as_deref(), want, "{f}");
+    }
+}
+
+#[test]
+fn device_backups_mail_and_ios_updates() {
+    let (_t, h) = home();
+    let b = h.join("Library/Application Support/MobileSync/Backup/00008110-ABCDEF");
+    file(&b.join("Manifest.db"), 900_000, 1);
+    let mut d = plist::Dictionary::new();
+    d.insert("Device Name".into(), "Anna's iPhone".into());
+    d.insert("Last Backup Date".into(), plist::Value::Date(std::time::SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(1_765_000_000)).unwrap().into()));
+    plist::Value::from(d).to_file_xml(b.join("Info.plist")).unwrap();
+    file(&h.join("Library/iTunes/iPhone Software Updates/iPhone_18.2_Restore.ipsw"), 800_000, 2);
+    file(&h.join("Library/Mail/V10/ABC/INBOX.mbox/Data/Attachments/1/a.pdf"), 400_000, 3);
+    file(&h.join("Library/Mail/V10/ABC/Sent.mbox/Data/Attachments/2/b.pdf"), 400_000, 4);
+    file(&h.join("Library/Messages/Attachments/ab/c.heic"), 700_000, 5);
+    let s = scan(&h);
+    let items = clean::items(&s, &h, true, &[], false);
+    let find = |n: &str| items.iter().find(|i| i.name.starts_with(n)).unwrap_or_else(|| panic!("{n} missing: {:?}", items.iter().map(|i| &i.name).collect::<Vec<_>>()));
+    assert!(find("Anna's iPhone, backed up").safety == "review" && find("Anna's iPhone").group == "iPhone and iPad");
+    assert_eq!(find("iPhone_18.2").safety, "safe");
+    let mail = find("Mail attachments");
+    assert!(mail.safety == "keep" && mail.size >= 800_000 && mail.note.contains("2 mailbox folders"), "{}", mail.note);
+    assert_eq!(find("Messages attachments").safety, "keep");
+    assert_eq!(clean::backup_name(&h.join("nowhere"), "1234567890"), "Device backup 12345678");
+}
+
+#[test]
+fn automatic_cleaning_takes_only_safe_caches_of_closed_apps() {
+    let item = |name: &str, group: &'static str, safety: &'static str| clean::Item { path: "/x".into(), name: name.into(), group, size: 1, safety, note: String::new() };
+    let running: std::collections::HashSet<String> = ["com.example.notes", "slack", "com.google.chrome"].map(String::from).into();
+    assert!(clean::auto_ok(&item("com.example.photos", "App caches", "safe"), &running));
+    assert!(!clean::auto_ok(&item("com.example.notes", "App caches", "safe"), &running));
+    assert!(!clean::auto_ok(&item("Slack – Cache", "App caches", "safe"), &running));
+    assert!(!clean::auto_ok(&item("Google", "Browser caches", "safe"), &running));
+    assert!(clean::auto_ok(&item("Google", "Browser caches", "safe"), &Default::default()));
+    assert!(!clean::auto_ok(&item("huggingface", "Developer", "review"), &running));
+    assert!(!clean::auto_ok(&item("Example Installer.dmg", "Installers", "safe"), &running));
+    assert!(!clean::auto_ok(&item("iPhone_18.ipsw", "iPhone and iPad", "safe"), &running));
+}
+
+#[test]
+fn updates_are_read_from_github_releases() {
+    let rel = |tag: &str, url: &str| format!(r#"{{"tag_name":"{tag}","html_url":"https://github.com/shafikshaon/diskly/releases/tag/{tag}","body":"Notes","assets":[{{"browser_download_url":"{url}"}}]}}"#);
+    let ok = "https://github.com/shafikshaon/diskly/releases/download/v0.6.0/Diskly.dmg";
+    let u = update::parse_release(rel("v0.6.0", ok).as_bytes(), "0.5.0").unwrap().unwrap();
+    assert_eq!((u.version.as_str(), u.dmg.as_deref()), ("0.6.0", Some(ok)));
+    assert_eq!(update::parse_release(rel("v0.5.0", ok).as_bytes(), "0.5.0").unwrap(), None);
+    assert_eq!(update::parse_release(rel("v0.4.9", ok).as_bytes(), "0.5.0").unwrap(), None);
+    // A download from anywhere else is never offered.
+    assert_eq!(update::parse_release(rel("v0.6.0", "https://evil.example/Diskly.dmg").as_bytes(), "0.5.0").unwrap().unwrap().dmg, None);
+    assert!(update::newer("0.10.0", "0.9.9") && !update::newer("1.0", "1.0.0") && update::parse_release(b"{}", "0.5.0").is_err());
+}
+
+#[test]
+fn menu_bar_week_and_drive_history() {
+    let day = |d: &str, used: u64| db::Day { day: d.into(), used, free: 0, written: None };
+    assert_eq!(crate::week(&[day("2026-12-20", 1)]).0, "Last 7 days: history starts today");
+    let (line, lines) = crate::week(&[day("2026-12-18", 10_000_000_000), day("2026-12-19", 12_000_000_000), day("2026-12-20", 17_000_000_000)]);
+    assert_eq!(line, "Last 3 days  ▁▃█  +7.0 GB");
+    assert!(lines[0].starts_with("Sun 20 Dec") && lines.len() == 3, "{lines:?}");
+    let c = db::open(Path::new(":memory:")).unwrap();
+    let now = crate::now();
+    for (d, used) in [(3, 10), (2, 20), (0, 25)] { db::add_drive_reading(&c, "A", "Backup", now - d * 86400, used, 100).unwrap() }
+    db::add_drive_reading(&c, "B", "Card", now - 9 * 86400, 5, 64).unwrap();
+    let days = db::drive_days(&c, "A").unwrap();
+    assert_eq!(days.iter().map(|d| (d.used, d.free)).collect::<Vec<_>>(), [(10, 90), (20, 80), (25, 75)]);
+    let known = db::known_drives(&c).unwrap();
+    assert_eq!(known.iter().map(|k| k.1.as_str()).collect::<Vec<_>>(), ["Backup", "Card"]);
+}
+
+#[test]
+fn copies_are_checked_before_anything_moves() {
+    let (_t, h) = home();
+    file(&h.join("a/x/1.bin"), 3000, 1);
+    file(&h.join("b/x/1.bin"), 3000, 1);
+    std::os::unix::fs::symlink("1.bin", h.join("a/x/l")).unwrap();
+    std::os::unix::fs::symlink("1.bin", h.join("b/x/l")).unwrap();
+    file(&h.join("b/x/._1.bin"), 10, 0); // what an exFAT drive adds
+    drives::same(&h.join("a/x"), &h.join("b/x")).unwrap();
+    file(&h.join("b/x/1.bin"), 3000, 2);
+    assert!(drives::same(&h.join("a/x"), &h.join("b/x")).unwrap_err().contains("contents differ"));
+    file(&h.join("b/x/1.bin"), 3000, 1);
+    file(&h.join("b/x/extra"), 1, 0);
+    assert!(drives::same(&h.join("a/x"), &h.join("b/x")).is_err());
+    // Same drive: refused before copying, and nothing is created.
+    assert!(drives::copy_checked(&h.join("a/x"), &h.join("c")).is_err());
+    fs::create_dir(h.join("c")).unwrap();
+    assert!(drives::copy_checked(&h.join("a/x"), &h.join("c")).unwrap_err().contains("same drive"));
+    assert!(!h.join("c/x").exists());
+    let info = |bus: &str| format!(r#"<?xml version="1.0"?><plist version="1.0"><dict><key>BusProtocol</key><string>{bus}</string><key>VolumeUUID</key><string>U1</string></dict></plist>"#);
+    assert_eq!(drives::parse_info(info("USB").as_bytes()), Some(("U1".into(), "USB".into())));
+    assert_eq!(drives::parse_info(info("Disk Image").as_bytes()), None);
+}
+
 #[test]
 fn docker_volumes_are_understood() {
     let v = clean::parse_volumes(r#"{"Images":[],"Volumes":[{"Name":"pg","Size":"1.2GB","Links":"1"},{"Name":"old","Size":"30MB","Links":"0"}]}"#).unwrap();
@@ -344,4 +477,19 @@ fn trash_and_put_back_on_a_disk_image() {
     assert!(!p.exists() && place.starts_with(&v), "{place:?}");
     clean::put_back(&place, ino, &p).unwrap();
     assert_eq!(fs::read(&p).unwrap(), vec![5; 1234]);
+
+    // Moving to another drive: a checked copy there, the original still here until it goes to the Trash.
+    let dest = PathBuf::from(std::env::var("DISKLY_TEST_DEST").expect("set by test-trash.sh"));
+    assert!(dest.to_string_lossy().starts_with("/Volumes/DisklyDest"));
+    file(&v.join("project/data/big.bin"), 2_000_000, 7);
+    file(&v.join("project/notes.txt"), 300, 8);
+    std::os::unix::fs::symlink("notes.txt", v.join("project/link")).unwrap();
+    let copy = drives::copy_checked(&v.join("project"), &dest).unwrap();
+    assert_eq!(copy, dest.join("project"));
+    drives::same(&v.join("project"), &copy).unwrap();
+    assert!(v.join("project/data/big.bin").exists(), "the original stays until it is trashed");
+    assert!(drives::copy_checked(&v.join("project"), &dest).unwrap_err().contains("already has"));
+    file(&v.join("huge.bin"), 40_000_000, 1);
+    assert!(drives::copy_checked(&v.join("huge.bin"), &dest).unwrap_err().contains("enough free space"));
+    assert!(!dest.join("huge.bin").exists());
 }
