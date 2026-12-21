@@ -32,7 +32,11 @@ The default signature only suits this Mac. To share it, join the Apple Developer
 `NOTARY_PROFILE` is the name you gave `xcrun notarytool store-credentials`. `PRIVACY.md` is a draft policy.
 
 ## Publishing an update
-Diskly checks `github.com/shafikshaon/diskly` releases. Bump the version in `Cargo.toml`, `tauri.conf.json` and `build-app.sh`, run `./release.sh`, then publish a GitHub release tagged `vX.Y.Z` with `dist/Diskly.dmg` attached. The repository must be public for the check to see it.
+Diskly checks `github.com/shafikshaon/diskly` releases. Bump the version in `Cargo.toml`, `tauri.conf.json` and `build-app.sh`, commit, then push a tag:
+
+    git tag vX.Y.Z && git push origin vX.Y.Z
+
+The Release workflow (`.github/workflows/release.yml`) tests, builds `Diskly.dmg`, keeps it as a workflow artifact and publishes a GitHub release with it attached. With the secrets `MACOS_CERT_P12`, `MACOS_CERT_PASSWORD`, `APPLE_ID` and `APPLE_APP_PASSWORD` set, it signs and notarizes with `./release.sh`; without them the release stays a draft, since the app installs only Developer ID–signed updates. To release by hand instead, run `./release.sh` and attach `dist/Diskly.dmg` to a release tagged `vX.Y.Z`. The repository must be public for the check to see it.
 
 ## Uninstall
 Turn off "Open Diskly at login", quit (⌘Q), then remove the app and the history folder. `rustup self uninstall` removes Rust.
