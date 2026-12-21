@@ -37,7 +37,17 @@ jobs:
       TEAM_ID: 773VX9J2VD
       HAS_SIGNING: ${{ secrets.MACOS_CERT_P12 != '' && secrets.APPLE_ID != '' }}
     steps:
-      - uses: actions/checkout@v4
+      # actions/checkout can't fetch from a SHA-256 repository like this one, so plain git does it.
+      - name: Check out
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          git init -q --object-format=sha256 .
+          git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
+          git config "http.https://github.com/.extraheader" "$auth"
+          git fetch -q --no-tags --depth 1 origin "$GITHUB_SHA"
+          git checkout -q --detach FETCH_HEAD
 
       - name: Check the version
         id: version
@@ -111,7 +121,9 @@ jobs:
           case "$draft" in
             none)
               flags=(); [[ "$HAS_SIGNING" == true ]] || flags=(--draft)
-              gh release create "$TAG" dist/Diskly.dmg --target "$GITHUB_SHA" --title "Diskly ${TAG#v}" --generate-notes "${flags[@]}" ;;
+              # Tag the built commit with git: the releases API may not take a SHA-256 commit ID.
+              git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null || { git tag "$TAG" "$GITHUB_SHA" && git push -q origin "refs/tags/$TAG"; }
+              gh release create "$TAG" dist/Diskly.dmg --verify-tag --title "Diskly ${TAG#v}" --generate-notes "${flags[@]}" ;;
             true)
               gh release upload "$TAG" dist/Diskly.dmg --clobber
               echo "Updated the DMG of draft release $TAG." ;;
@@ -119,6 +131,8 @@ jobs:
               echo "::notice::$TAG is already released. Bump the version to make a new release; this DMG is kept as a workflow artifact only." ;;
           esac
 
-      - name: Remove the signing keychain
-        if: always() && env.HAS_SIGNING == 'true'
-        run: security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true
+      - name: Clean up
+        if: always()
+        run: |
+          git config --unset-all "http.https://github.com/.extraheader" || true
+          [[ "$HAS_SIGNING" != true ]] || security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true
