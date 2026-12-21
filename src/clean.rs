@@ -7,6 +7,7 @@ use std::fs;
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
+use serde::Deserialize;
 use std::process::Command;
 
 #[derive(Serialize, Clone)]
@@ -232,6 +233,145 @@ pub fn projects(scan: &Scan, home: &Path, exclude: &[String]) -> Vec<Project> {
     out
 }
 
+// ---- Old developer tools ----
+
+#[derive(Serialize, Clone, Debug)]
+pub struct Toolchain { pub id: String, pub tool: &'static str, pub version: String, pub path: String, pub size: u64, pub in_use: bool, pub how: &'static str }
+
+fn version_key(v: &str) -> Vec<u64> { v.trim_start_matches('v').split(|c: char| !c.is_ascii_digit()).filter_map(|p| p.parse().ok()).collect() }
+
+/// Installed versions of Node (nvm), Python (pyenv) and Rust (rustup), and iOS simulator runtimes.
+/// The version each tool uses by default is marked in use and can't be removed.
+pub fn toolchains(scan: &Scan, home: &Path) -> Vec<Toolchain> {
+    let mut out = Vec::new();
+    let read = |p: PathBuf| fs::read_to_string(p).unwrap_or_default();
+    let mut push = |tool, version: String, path: PathBuf, in_use, how| {
+        out.push(Toolchain { id: format!("{tool}:{version}"), tool, size: scan.size_of(&path), path: path.to_string_lossy().into_owned(), version, in_use, how });
+    };
+    let mut node: Vec<String> = subfolders(&home.join(".nvm/versions/node")).into_iter().map(|x| x.1).filter(|n| n.starts_with('v')).collect();
+    node.sort_by_key(|v| version_key(v));
+    let alias = read(home.join(".nvm/alias/default")).trim().to_string();
+    let wanted = node.iter().rev().find(|v| **v == alias || v.trim_start_matches('v') == alias || v.trim_start_matches('v').starts_with(&format!("{}.", alias.trim_start_matches('v'))))
+        .or(node.last()).cloned();
+    for v in &node { push("Node.js", v.clone(), home.join(".nvm/versions/node").join(v), Some(v) == wanted.as_ref(), "trash") }
+    let global = read(home.join(".pyenv/version"));
+    let global: Vec<&str> = global.split_whitespace().collect();
+    for (p, v) in subfolders(&home.join(".pyenv/versions")) { let used = global.contains(&v.as_str()); push("Python", v, p, used, "trash") }
+    let settings = read(home.join(".rustup/settings.toml"));
+    let default = settings.lines().find_map(|l| l.trim().strip_prefix("default_toolchain")).map(|l| l.trim_start_matches([' ', '=']).trim().trim_matches('"').to_string()).unwrap_or_default();
+    for (p, v) in subfolders(&home.join(".rustup/toolchains")) {
+        let used = !default.is_empty() && (v == default || v.starts_with(&format!("{default}-")));
+        push("Rust", v, p, used, "rustup")
+    }
+    if let Ok(json) = output("/usr/bin/xcrun", &["simctl", "runtime", "list", "-j"]) { out.extend(parse_runtimes(&json)) }
+    out.sort_by(|a, b| a.tool.cmp(b.tool).then(version_key(&b.version).cmp(&version_key(&a.version))));
+    out
+}
+
+/// Reads `xcrun simctl runtime list -j`.
+pub fn parse_runtimes(json: &str) -> Vec<Toolchain> {
+    let v: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
+    let mut out: Vec<Toolchain> = v.as_object().into_iter().flatten().filter_map(|(id, r)| {
+        let platform = r["platformIdentifier"].as_str().unwrap_or("").rsplit('.').next().unwrap_or("").replace("platform", "").replace("simulator", "");
+        let name = match platform.as_str() { "iphone" => "iOS", "appletv" => "tvOS", "watch" => "watchOS", "xr" => "visionOS", _ => "Simulator" };
+        Some(Toolchain { id: format!("simulator:{id}"), tool: "Simulator runtimes", version: format!("{name} {} ({})", r["version"].as_str()?, r["build"].as_str().unwrap_or("")),
+            path: r["path"].as_str().unwrap_or("").into(), size: r["sizeBytes"].as_u64().unwrap_or(0), in_use: r["deletable"].as_bool() == Some(false), how: "simctl" })
+    }).collect();
+    out.sort_by(|a, b| a.version.cmp(&b.version));
+    out
+}
+
+/// Removes a toolchain the way its tool would. Returns what was done, for the history.
+pub fn remove_toolchain(t: &Toolchain, home: &Path, exclude: &[String]) -> Result<(String, Option<(PathBuf, u64)>), String> {
+    if t.in_use { return Err(format!("{} {} is the one in use.", t.tool, t.version)) }
+    match t.how {
+        "trash" => {
+            if let Some(why) = refusal(Path::new(&t.path), home, exclude) { return Err(why) }
+            to_trash(Path::new(&t.path)).map(|r| ("Moved to Trash".into(), Some(r)))
+        }
+        "rustup" => {
+            let rustup = home.join(".cargo/bin/rustup");
+            let name = Path::new(&t.path).file_name().ok_or("No name")?.to_string_lossy().into_owned();
+            output(&rustup.to_string_lossy(), &["toolchain", "uninstall", &name]).map(|_| ("Uninstalled with rustup".into(), None))
+        }
+        "simctl" => {
+            let id = t.id.strip_prefix("simulator:").filter(|i| i.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')).ok_or("Unknown runtime")?;
+            output("/usr/bin/xcrun", &["simctl", "runtime", "delete", id]).map(|_| ("Deleted with simctl".into(), None))
+        }
+        _ => Err("Unknown tool".into()),
+    }
+}
+
+// ---- Docker images ----
+
+#[derive(Serialize, Debug, PartialEq)]
+pub struct Image { pub id: String, pub name: String, pub size: String, pub created: String, pub used: bool }
+
+pub fn docker_images() -> Result<Vec<Image>, String> {
+    let Some(d) = docker() else { return Ok(vec![]) };
+    let images = output(d, &["images", "--format", "{{json .}}"]).map_err(|_| "Docker isn't running".to_string())?;
+    let used = output(d, &["container", "ls", "-a", "--format", "{{.Image}}"]).unwrap_or_default();
+    Ok(parse_images(&images, &used.lines().map(String::from).collect()))
+}
+pub fn parse_images(lines: &str, used: &HashSet<String>) -> Vec<Image> {
+    lines.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).map(|v| {
+        let s = |k: &str| v[k].as_str().unwrap_or("").to_string();
+        let (repo, tag, id) = (s("Repository"), s("Tag"), s("ID"));
+        let name = if repo == "<none>" { "Untagged image".into() } else if tag == "<none>" { repo.clone() } else { format!("{repo}:{tag}") };
+        let used = used.contains(&name) || (tag == "latest" && used.contains(&repo)) || used.iter().any(|u| !id.is_empty() && u.starts_with(&id));
+        Image { id, name, size: s("Size"), created: s("CreatedSince"), used }
+    }).collect()
+}
+/// Removes one image. Docker itself refuses while a container uses it.
+pub fn remove_image(id: &str) -> Result<String, String> {
+    if id.len() < 12 || !id.chars().all(|c| c.is_ascii_hexdigit()) { return Err("Not an image ID".into()) }
+    output(docker().ok_or("Docker not found")?, &["image", "rm", id]).map(|_| "Removed".into())
+}
+
+// ---- Rules ----
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Rule { pub folder: String, pub kind: String, pub days: i64, pub on: bool }
+
+fn rule_kind(kind: &str, name: &str, dir: bool) -> bool {
+    let e = name.rsplit_once('.').map(|x| x.1.to_lowercase()).unwrap_or_default();
+    match kind {
+        "any" => true,
+        "screenshots" => !dir && ["Screenshot ", "Screen Shot ", "Screen Recording ", "CleanShot "].iter().any(|p| name.starts_with(p)),
+        "installers" => !dir && matches!(e.as_str(), "dmg" | "pkg" | "mpkg" | "xip" | "iso"),
+        "archives" => !dir && (matches!(e.as_str(), "zip" | "rar" | "7z" | "tgz" | "tar" | "gz" | "bz2" | "xz") || name.ends_with(".tar.gz")),
+        _ => false,
+    }
+}
+
+/// Items directly inside the rule's folder that match and haven't changed or arrived for `days`.
+pub fn rule_matches(r: &Rule, home: &Path, exclude: &[String], now: i64) -> Vec<Item> {
+    let mut out: Vec<Item> = subfolders(Path::new(&r.folder)).into_iter().filter(|(_, n)| !n.starts_with('.')).filter_map(|(p, n)| {
+        let m = fs::symlink_metadata(&p).ok()?;
+        // ctime changes when an item is moved or downloaded into the folder.
+        let age = now - m.mtime().max(m.ctime());
+        if age < r.days * 86400 || !rule_kind(&r.kind, &n, m.is_dir()) || refusal(&p, home, exclude).is_some() { return None }
+        Some(Item { size: disk_size(&p), path: p.to_string_lossy().into_owned(), name: n, group: "Rule", safety: "safe", note: format!("Unchanged for {} days", age / 86400) })
+    }).collect();
+    out.sort_by(|a, b| b.size.cmp(&a.size));
+    out
+}
+
+// ---- Files by type ----
+
+pub fn type_exts(kind: &str) -> &'static [&'static str] {
+    match kind {
+        "Videos" => &["mov", "mp4", "m4v", "mkv", "avi", "webm", "wmv", "mts", "braw"],
+        "Archives" => &["zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "xz"],
+        "Disk images" => &["dmg", "iso", "img", "sparseimage", "vmdk", "qcow2", "vdi"],
+        "Installers" => &["pkg", "mpkg", "xip", "ipsw"],
+        "Photos" => &["jpg", "jpeg", "png", "heic", "heif", "tif", "tiff", "raw", "cr2", "cr3", "nef", "arw", "dng", "psd"],
+        "Audio" => &["mp3", "m4a", "wav", "aiff", "aif", "flac", "aac", "ogg"],
+        "Documents" => &["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "pages", "numbers", "key", "epub"],
+        _ => &[],
+    }
+}
+
 // ---- Automatic cleaning ----
 
 const BROWSER_IDS: [&str; 6] = ["com.google.chrome", "org.mozilla.firefox", "com.apple.safari", "com.brave.browser", "com.microsoft.edgemac", "company.thebrowser.browser"];
@@ -268,7 +408,22 @@ pub fn auto_ok(i: &Item, running: &HashSet<String>) -> bool {
 // ---- Duplicates and similar photos ----
 
 #[derive(Serialize, Clone)]
-pub struct Group { pub files: Vec<FileInfo>, pub waste: u64 }
+pub struct Group { pub files: Vec<FileInfo>, pub waste: u64, /// Bytes each file uses on its own; less than its size for a Finder copy that shares storage.
+    pub private: Vec<u64> }
+
+/// Bytes only this file uses: what deleting it frees. Lower than its size when it shares storage
+/// with a copy, as copies made in Finder on APFS do.
+pub fn private_size(p: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(p.as_os_str().as_bytes()).ok()?;
+    // SAFETY: zeroed is a valid attrlist; the buffer is large enough for a length and one 64-bit value.
+    let mut al: libc::attrlist = unsafe { std::mem::zeroed() };
+    al.bitmapcount = libc::ATTR_BIT_MAP_COUNT;
+    al.forkattr = libc::ATTR_CMNEXT_PRIVATESIZE;
+    let mut buf = [0u8; 32];
+    let r = unsafe { libc::getattrlist(c.as_ptr(), &mut al as *mut _ as *mut libc::c_void, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), libc::FSOPT_ATTR_CMN_EXTENDED | libc::FSOPT_NOFOLLOW) };
+    (r == 0 && u32::from_ne_bytes(buf[0..4].try_into().ok()?) >= 12).then(|| i64::from_ne_bytes(buf[4..12].try_into().unwrap()).max(0) as u64)
+}
 
 pub(crate) fn digest(path: &str, limit: Option<u64>) -> Option<blake3::Hash> {
     let f = fs::File::open(path).ok()?;
@@ -292,8 +447,10 @@ fn regroup<K: std::hash::Hash + Eq + Send>(groups: Vec<Vec<FileInfo>>, key: impl
 fn grouped(mut groups: Vec<Vec<FileInfo>>) -> Vec<Group> {
     for g in &mut groups { g.sort_by(|a, b| a.modified.cmp(&b.modified).then(a.path.cmp(&b.path))) }
     let mut out: Vec<Group> = groups.into_iter().map(|files| {
-        let total: u64 = files.iter().map(|f| f.size).sum();
-        Group { waste: total - files.iter().map(|f| f.size).max().unwrap_or(0), files }
+        let private: Vec<u64> = files.iter().map(|f| private_size(Path::new(&f.path)).map_or(f.size, |p| p.min(f.size))).collect();
+        // What removing all but one frees, at best: keep the one that frees least on its own.
+        let total: u64 = private.iter().sum();
+        Group { waste: total - private.iter().copied().min().unwrap_or(0), files, private }
     }).collect();
     out.sort_by(|a, b| b.waste.cmp(&a.waste));
     out.truncate(300);
@@ -411,6 +568,12 @@ fn local_snapshots() -> Vec<String> {
 
 pub fn tools() -> Vec<Tool> {
     let mut out = Vec::new();
+    if let Some(brew) = ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"].into_iter().find(|p| Path::new(p).exists()) {
+        let dry = output(brew, &["cleanup", "--prune=all", "-n"]).unwrap_or_default();
+        let free = dry.lines().rev().find(|l| l.contains("would free")).map(|l| l.trim().trim_start_matches("==> ").to_string());
+        out.push(Tool { id: "brew", name: "Homebrew old versions and downloads", ready: free.is_some(), detail: free.unwrap_or_else(|| "Nothing to remove".into()),
+            note: "Runs “brew cleanup”: deletes old versions of what you installed with Homebrew, and its downloads, for good. Current versions stay." });
+    }
     let snaps = local_snapshots();
     out.push(Tool { id: "snapshots", name: "Time Machine local snapshots", ready: !snaps.is_empty(),
         detail: if snaps.is_empty() { "None on this Mac".into() } else { format!("{} snapshots, newest {}", snaps.len(), snaps.last().unwrap()) },
@@ -452,13 +615,14 @@ pub fn run_tool(id: &str) -> Result<String, String> {
         }
         "docker-cache" => output(docker().ok_or("Docker not found")?, &["builder", "prune", "-f"]).map(last_line),
         "docker-images" => output(docker().ok_or("Docker not found")?, &["image", "prune", "-a", "-f"]).map(last_line),
+        "brew" => output(["/opt/homebrew/bin/brew", "/usr/local/bin/brew"].into_iter().find(|p| Path::new(p).exists()).ok_or("Homebrew not found")?, &["cleanup", "--prune=all"]).map(|s| s.lines().rev().find(|l| l.contains("freed")).unwrap_or("Done").trim().trim_start_matches("==> ").to_string()),
         "simulators" => output("/usr/bin/xcrun", &["simctl", "delete", "unavailable"]).map(|_| "Deleted unavailable simulators".into()),
         _ => Err("Unknown tool".into()),
     }
 }
 fn last_line(s: String) -> String { s.lines().last().unwrap_or("Done").to_string() }
 
-fn disk_size(p: &Path) -> u64 {
+pub fn disk_size(p: &Path) -> u64 {
     let Ok(m) = fs::symlink_metadata(p) else { return 0 };
     m.blocks() * 512 + if m.is_dir() { subfolders(p).iter().map(|(c, _)| disk_size(c)).sum() } else { 0 }
 }

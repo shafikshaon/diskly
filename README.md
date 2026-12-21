@@ -14,11 +14,14 @@ Rust is in `~/.cargo`; run `. "$HOME/.cargo/env"` first if `cargo` isn't found.
 - Files go to the Trash. Only "Empty Trash" and the listed system tools delete for good, and both ask first.
 - `refusal()` in `src/clean.rs` checks every removal. It blocks system folders, keys, mail, Photos libraries, symbolic links and your exclusions.
 - Moving to another drive copies first, compares every file, and only then moves the original to the Trash.
+- Compressing a folder makes a compressed copy, compares every file, swaps it in, and moves the original to the Trash.
+- Rules look only at items directly inside the chosen folder, pass the same `refusal()` check, and list every item in Cleanup history.
+- The `diskly` command only reads history, except `diskly scan`, which saves a scan like the app does.
 - Automatic cleaning is off by default, and takes only safe caches and logs of apps that aren't open.
 - The only network request is the weekly update check to GitHub, which can be turned off. An update is installed only if it carries the team's Developer ID signature and passes Apple's check. History is in `~/Library/Application Support/app.diskly.mac`.
 
 ## Layout
-`scan.rs` disk scan · `db.rs` history, changes, forecast · `clean.rs` cleanup, projects, installers, duplicates, apps · `drives.rs` external drives, checked copies · `update.rs` updates · `photo.rs` similar photos and previews · `watch.rs` changed folders · `mac.rs` notifications, file panels, iCloud · `health.rs` SSD data · `main.rs` app, menu bar, schedule · `ui/` interface
+`scan.rs` disk scan · `db.rs` history, changes, forecast · `clean.rs` cleanup, projects, installers, duplicates, apps · `drives.rs` external drives, checked copies · `update.rs` updates · `photo.rs` similar photos and previews · `watch.rs` changed folders · `mac.rs` notifications, file panels, iCloud · `health.rs` SSD data · `cli.rs` Terminal command · `main.rs` app, menu bar, schedule · `ui/` interface
 
 ## Selling it
 The default signature only suits this Mac. To share it, join the Apple Developer Program, then:

@@ -80,3 +80,4 @@ input.search { width: 280px; margin-bottom: 10px; display: block; } button.sort 
   body { display: block; height: auto; background: #fff; color: #000; } nav, #bar, #drag, #progress, #banner, #toast, #tip, button, select, input, details { display: none !important; }
   main { overflow: visible; padding: 0; } .card { box-shadow: none; break-inside: avoid; } #view.in { animation: none; }
 }
+pre.code { background: var(--track); border-radius: 8px; padding: 10px 12px; font: 12px/1.5 ui-monospace, Menlo, monospace; margin: 0 0 12px; white-space: pre-wrap; }

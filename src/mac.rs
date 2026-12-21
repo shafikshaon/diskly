@@ -114,6 +114,17 @@ pub fn icloud_ready(path: &Path) -> bool {
     })
 }
 
+/// Free space as Finder counts it, which includes space macOS can purge by itself.
+pub fn important_free(path: &Path) -> Option<u64> {
+    objc2::rc::autoreleasepool(|_| {
+        let url = NSURL::from_directory_path(path)?;
+        let mut v = None;
+        // SAFETY: a constant string exported by Foundation, read for a value of type NSNumber.
+        unsafe { url.getResourceValue_forKey_error(&mut v, objc2_foundation::NSURLVolumeAvailableCapacityForImportantUsageKey) }.ok()?;
+        v?.downcast::<NSNumber>().ok().map(|n| n.longLongValue().max(0) as u64)
+    })
+}
+
 /// Removes the downloaded copy of an iCloud Drive file. The file stays in iCloud.
 pub fn evict(path: &Path) -> Result<(), String> {
     objc2::rc::autoreleasepool(|_| {

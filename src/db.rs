@@ -24,9 +24,12 @@ pub struct Settings {
     pub auto_erase: bool,
     pub updates: bool,
     pub toured: bool,
+    /// Folders to warn about when they pass a size, in GB.
+    pub watches: Vec<(String, f64)>,
+    pub rules: Vec<crate::clean::Rule>,
 }
 impl Default for Settings {
-    fn default() -> Self { Settings { scan_hours: 24, alert_gb: 10.0, alerts: true, weekly: true, menu_bar: true, exclude: vec![], auto_clean_days: 0, auto_erase: false, updates: true, toured: false } }
+    fn default() -> Self { Settings { scan_hours: 24, alert_gb: 10.0, alerts: true, weekly: true, menu_bar: true, exclude: vec![], auto_clean_days: 0, auto_erase: false, updates: true, toured: false, watches: vec![], rules: vec![] } }
 }
 
 #[derive(Serialize, Clone)]
@@ -44,6 +47,8 @@ pub fn day(ts: i64) -> String {
 
 pub fn open(path: &Path) -> Result<Connection> {
     let c = Connection::open(path)?;
+    // The command-line tool may read while the app writes.
+    c.busy_timeout(std::time::Duration::from_secs(10))?;
     c.execute_batch(
         "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA auto_vacuum=INCREMENTAL;
          CREATE TABLE IF NOT EXISTS paths(id INTEGER PRIMARY KEY, path TEXT UNIQUE NOT NULL);
@@ -119,7 +124,7 @@ pub fn snapshots(c: &Connection) -> Result<Vec<Snapshot>> {
         }))?.collect()
 }
 
-fn sizes(c: &Connection, snap: i64) -> Result<HashMap<String, u64>> {
+pub fn sizes(c: &Connection, snap: i64) -> Result<HashMap<String, u64>> {
     c.prepare("SELECT p.path, s.size FROM sizes s JOIN paths p ON p.id=s.path WHERE s.snap=?")?
         .query_map([snap], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64)))?.collect()
 }

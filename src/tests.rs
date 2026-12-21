@@ -194,6 +194,8 @@ fn whole_flow_on_a_made_up_home() {
     o["top"] = serde_json::json!(s.root.children.iter().take(6).map(|d| serde_json::json!({ "path": h.join(&d.name), "size": d.size })).collect::<Vec<_>>());
     for s in o["snapshots"].as_array_mut().unwrap() { s["cats"] = serde_json::json!([14e9 as u64, 11e9 as u64, 6e9 as u64, 9e9 as u64, 2e9 as u64, 3e9 as u64, 5e9 as u64, 4e9 as u64]); }
     o["version"] = serde_json::json!(env!("CARGO_PKG_VERSION"));
+    o["purgeable"] = serde_json::json!(6_400_000_000u64);
+    std::fs::write(std::path::Path::new(&out).with_file_name("bars.png"), crate::photo::bars_png(&[80, 81, 79, 83, 84, 82, 86]).unwrap()).unwrap();
     let at = |p: &str| h.join(p).to_string_lossy().into_owned();
     let dump = serde_json::json!({
         "overview": o, "folder": crate::folder_of(&s, h.to_str().unwrap()).unwrap(), "cleanable": { "items": items, "trash": 48_000_000 }, "duplicates": dups, "cache_growth": growth, "thumb": thumb, "similar_photos": [{ "waste": 5_400_000, "files": [shot("Pictures/Beach.jpg", 4_200_000), shot("Pictures/Beach edited.heic", 2_900_000), shot("Downloads/IMG_2041.jpg", 2_500_000)] }], "docker_volumes": [clean::Volume { name: "shop_postgres".into(), size: "1.2GB".into(), used: true }], "large_files": files, "leftovers": left,
@@ -202,7 +204,16 @@ fn whole_flow_on_a_made_up_home() {
         "changes": [db::Change { path: at("Movies"), before: None, after: Some(3_100_000_000), delta: 3_100_000_000 }, db::Change { path: at("Library/Developer"), before: Some(8_200_000_000), after: Some(9_400_000_000), delta: 1_200_000_000 }, db::Change { path: at("Downloads"), before: Some(6_000_000_000), after: Some(4_100_000_000), delta: -1_900_000_000 }],
         "ssd_health": { "health": crate::health::Health { status: Some("Verified".into()), wear: Some(7), spare: Some(100), celsius: Some(30), written: Some(160_000_000_000_000), read: Some(380_000_000_000_000), hours: Some(4700), cycles: Some(1400), unsafe_shutdowns: Some(110), media_errors: Some(0) }, "days": days, "written_today": 12_000_000_000u64 },
         "cleanups": [{ "ts": now, "path": at("Library/Caches/Google"), "size": 5_200_000, "action": "Moved to Trash", "id": 1, "can_restore": true }, { "ts": now - 9000, "path": at("Library/Logs/Example"), "size": 1_300_000, "action": "Put back", "id": 2, "can_restore": false }],
-        "get_settings": { "scan_hours": 24, "alert_gb": 10.0, "alerts": true, "weekly": true, "menu_bar": true, "exclude": [at("Documents/Tax")], "login": false, "full_access": false, "data": at("Library/Application Support/app.diskly.mac"), "auto_clean_days": 7, "auto_erase": false, "updates": true, "toured": true },
+        "get_settings": { "scan_hours": 24, "alert_gb": 10.0, "alerts": true, "weekly": true, "menu_bar": true, "exclude": [at("Documents/Tax")], "login": false, "full_access": false, "data": at("Library/Application Support/app.diskly.mac"), "auto_clean_days": 7, "auto_erase": false, "updates": true, "toured": true, "watches": [[at("Downloads"), 20.0]],
+            "rules": [{ "folder": at("Desktop"), "kind": "screenshots", "days": 30, "on": true }, { "folder": at("Downloads"), "kind": "installers", "days": 14, "on": false }] },
+        "toolchains": [
+            { "id": "Node.js:v20.11.1", "tool": "Node.js", "version": "v20.11.1", "path": at(".nvm/versions/node/v20.11.1"), "size": 190_000_000, "in_use": true, "how": "trash" },
+            { "id": "Node.js:v18.19.0", "tool": "Node.js", "version": "v18.19.0", "path": at(".nvm/versions/node/v18.19.0"), "size": 176_000_000, "in_use": false, "how": "trash" },
+            { "id": "Rust:nightly", "tool": "Rust", "version": "nightly-2024-01-01-aarch64-apple-darwin", "path": at(".rustup/toolchains/nightly"), "size": 1_300_000_000u64, "in_use": false, "how": "rustup" },
+            { "id": "simulator:A1", "tool": "Simulator runtimes", "version": "iOS 17.2 (21C62)", "path": "", "size": 7_400_000_000u64, "in_use": false, "how": "simctl" }],
+        "docker_images": [clean::Image { id: "1a2b3c4d5e6f".into(), name: "postgres:16".into(), size: "430MB".into(), created: "2 months ago".into(), used: true }, clean::Image { id: "999988887777".into(), name: "Untagged image".into(), size: "80MB".into(), created: "1 year ago".into(), used: false }],
+        "files_of_type": s.files.iter().filter(|f| f.path.ends_with(".mov") || f.path.ends_with(".dmg")).collect::<Vec<_>>(),
+        "rule_preview": [clean::Item { path: at("Desktop/Screenshot 2026-10-01 at 09.12.44.png"), name: "Screenshot 2026-10-01 at 09.12.44.png".into(), group: "Rule", size: 2_400_000, safety: "safe", note: "Unchanged for 81 days".into() }],
         "projects": [clean::Project { path: at("Projects/shop/node_modules"), project: at("Projects/shop"), kind: "node_modules", size: 412_000_000, touched: now - 200 * 86400, blocked: None },
             clean::Project { path: at("Projects/engine/target"), project: at("Projects/engine"), kind: "Rust build folder", size: 4_100_000_000, touched: now - 3 * 86400, blocked: None },
             clean::Project { path: at("Code/old-app/Pods"), project: at("Code/old-app"), kind: "CocoaPods", size: 690_000_000, touched: now - 400 * 86400, blocked: None }],
@@ -422,7 +433,9 @@ fn menu_bar_week_and_drive_history() {
     let day = |d: &str, used: u64| db::Day { day: d.into(), used, free: 0, written: None };
     assert_eq!(crate::week(&[day("2026-12-20", 1)]).0, "Last 7 days: history starts today");
     let (line, lines) = crate::week(&[day("2026-12-18", 10_000_000_000), day("2026-12-19", 12_000_000_000), day("2026-12-20", 17_000_000_000)]);
-    assert_eq!(line, "Last 3 days  ▁▃█  +7.0 GB");
+    assert_eq!(line, "Last 3 days: +7.0 GB");
+    let png = crate::photo::bars_png(&[10, 12, 17]).unwrap();
+    assert!(png.starts_with(b"\x89PNG") && png.len() > 100);
     assert!(lines[0].starts_with("Sun 20 Dec") && lines.len() == 3, "{lines:?}");
     let c = db::open(Path::new(":memory:")).unwrap();
     let now = crate::now();
@@ -456,6 +469,111 @@ fn copies_are_checked_before_anything_moves() {
     let info = |bus: &str| format!(r#"<?xml version="1.0"?><plist version="1.0"><dict><key>BusProtocol</key><string>{bus}</string><key>VolumeUUID</key><string>U1</string></dict></plist>"#);
     assert_eq!(drives::parse_info(info("USB").as_bytes()), Some(("U1".into(), "USB".into())));
     assert_eq!(drives::parse_info(info("Disk Image").as_bytes()), None);
+}
+
+#[test]
+fn finder_copies_that_share_storage_free_almost_nothing() {
+    use std::os::unix::ffi::OsStrExt;
+    let (_t, h) = home();
+    file(&h.join("a.bin"), 3_000_000, 9);
+    let c = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::clonefile(c(&h.join("a.bin")).as_ptr(), c(&h.join("clone.bin")).as_ptr(), 0) }, 0);
+    fs::write(h.join("copy.bin"), fs::read(h.join("a.bin")).unwrap()).unwrap(); // fs::copy would clone
+    assert!(clean::private_size(&h.join("clone.bin")).unwrap() < 100_000, "a clone shares its storage");
+    assert!(clean::private_size(&h.join("copy.bin")).unwrap() >= 2_900_000, "a real copy doesn't");
+    let g = clean::duplicates(&scan(&h));
+    assert_eq!(g.len(), 1);
+    assert_eq!(g[0].files.len(), 3);
+    // Removing the two others frees one real copy, not two.
+    assert!(g[0].waste < 3_200_000 && g[0].waste >= 2_900_000, "{}", g[0].waste);
+}
+
+#[test]
+fn developer_toolchains_keep_the_one_in_use() {
+    let (_t, h) = home();
+    for d in [".nvm/versions/node/v18.19.0/bin/node", ".nvm/versions/node/v20.11.1/bin/node", ".nvm/versions/node/v20.9.0/bin/node", ".pyenv/versions/3.11.7/bin/python", ".pyenv/versions/3.12.1/bin/python",
+        ".rustup/toolchains/stable-aarch64-apple-darwin/bin/rustc", ".rustup/toolchains/nightly-2024-01-01-aarch64-apple-darwin/bin/rustc"] { file(&h.join(d), 600_000, 1) }
+    fs::write(h.join(".nvm/alias/default").tap_dir(), "20").unwrap();
+    fs::write(h.join(".pyenv/version"), "3.12.1\n").unwrap();
+    fs::write(h.join(".rustup/settings.toml"), "version = \"12\"\ndefault_toolchain = \"stable\"\n").unwrap();
+    let t = clean::toolchains(&scan(&h), &h);
+    let used: Vec<String> = t.iter().filter(|t| t.in_use).map(|t| t.id.clone()).collect();
+    assert_eq!(used, ["Node.js:v20.11.1", "Python:3.12.1", "Rust:stable-aarch64-apple-darwin"]);
+    assert_eq!(t.iter().filter(|t| t.tool == "Node.js").map(|t| t.version.as_str()).collect::<Vec<_>>(), ["v20.11.1", "v20.9.0", "v18.19.0"]);
+    let old = t.iter().find(|t| t.id == "Node.js:v18.19.0").unwrap();
+    assert!(old.size >= 600_000 && old.how == "trash");
+    assert!(clean::remove_toolchain(t.iter().find(|t| t.in_use).unwrap(), &h, &[]).is_err());
+    let rt = clean::parse_runtimes(r#"{"A1B2":{"build":"21C62","deletable":true,"identifier":"A1B2","platformIdentifier":"com.apple.platform.iphonesimulator","sizeBytes":7400000000,"version":"17.2","path":"/Library/Developer/CoreSimulator/Volumes/iOS_21C62"},"C3":{"build":"22A","deletable":false,"platformIdentifier":"com.apple.platform.watchsimulator","sizeBytes":5,"version":"11.0"}}"#);
+    assert_eq!(rt.iter().map(|r| (r.version.as_str(), r.in_use)).collect::<Vec<_>>(), [("iOS 17.2 (21C62)", false), ("watchOS 11.0 (22A)", true)]);
+}
+trait TapDir { fn tap_dir(self) -> Self; }
+impl TapDir for PathBuf { fn tap_dir(self) -> Self { fs::create_dir_all(self.parent().unwrap()).unwrap(); self } }
+
+#[test]
+fn docker_images_and_which_are_used() {
+    let lines = r#"{"ID":"1a2b3c4d5e6f","Repository":"postgres","Tag":"16","Size":"430MB","CreatedSince":"2 months ago"}
+{"ID":"aaaabbbbcccc","Repository":"node","Tag":"latest","Size":"1.1GB","CreatedSince":"5 days ago"}
+{"ID":"999988887777","Repository":"<none>","Tag":"<none>","Size":"80MB","CreatedSince":"1 year ago"}"#;
+    let used: std::collections::HashSet<String> = ["postgres:16", "node"].map(String::from).into();
+    let i = clean::parse_images(lines, &used);
+    assert_eq!(i.iter().map(|i| (i.name.as_str(), i.used)).collect::<Vec<_>>(), [("postgres:16", true), ("node:latest", true), ("Untagged image", false)]);
+    assert!(clean::remove_image("postgres; rm -rf /").is_err() && clean::remove_image("12ab").is_err());
+}
+
+#[test]
+fn rules_take_only_old_matching_items() {
+    let (_t, h) = home();
+    for p in ["Downloads/Screenshot 2026-01-01 at 10.00.png", "Downloads/Screen Recording 1.mov", "Downloads/notes.txt", "Downloads/App.dmg", "Downloads/old.zip", "Downloads/new.zip", "Downloads/folder/x", "Downloads/.hidden"] { file(&h.join(p), 1000, 1) }
+    for p in ["Screenshot 2026-01-01 at 10.00.png", "Screen Recording 1.mov", "notes.txt", "App.dmg", "old.zip", "folder", ".hidden"] { touch(&h.join("Downloads").join(p), "202001010000") }
+    let rule = |kind: &str, days| clean::Rule { folder: h.join("Downloads").to_string_lossy().into_owned(), kind: kind.into(), days, on: true };
+    // A file touched in 2020 still has a recent change time, as if it had just arrived, so ages count from now.
+    let now = crate::now() + 40 * 86400;
+    let names = |r: &clean::Rule| { let mut v: Vec<String> = clean::rule_matches(r, &h, &[], now).into_iter().map(|i| i.name).collect(); v.sort(); v };
+    assert_eq!(names(&rule("screenshots", 30)), ["Screen Recording 1.mov", "Screenshot 2026-01-01 at 10.00.png"]);
+    assert_eq!(names(&rule("installers", 30)), ["App.dmg"]);
+    assert_eq!(names(&rule("archives", 30)), ["new.zip", "old.zip"]);
+    assert_eq!(names(&rule("any", 30)).len(), 7, "hidden files are left alone");
+    assert!(names(&rule("any", 60)).is_empty(), "nothing is old enough");
+    // The guard still applies: a protected folder isn't touched.
+    assert!(clean::rule_matches(&rule("any", 30), &h, &[h.join("Downloads").to_string_lossy().into_owned()], now).is_empty());
+}
+
+#[test]
+fn compressing_keeps_every_byte_and_saves_space() {
+    let (_t, h) = home();
+    let text: String = (0..60_000).map(|i| format!("line {i} of a very repetitive log file\n")).collect();
+    for i in 0..4 { fs::create_dir_all(h.join("logs/sub")).unwrap(); fs::write(h.join(format!("logs/sub/{i}.log")), &text).unwrap() }
+    std::os::unix::fs::symlink("sub/0.log", h.join("logs/link")).unwrap();
+    let (tmp, before, after) = drives::compress(&h.join("logs")).unwrap();
+    assert!(after * 4 < before, "{before} -> {after}");
+    drives::same(&h.join("logs"), &tmp).unwrap();
+    assert_eq!(fs::read_to_string(tmp.join("sub/3.log")).unwrap(), text);
+    fs::remove_dir_all(&tmp).unwrap();
+    file(&h.join("random/r.bin"), 0, 0);
+    let mut noise = vec![0u8; 3_000_000];
+    blake3::Hasher::new().update(b"noise").finalize_xof().fill(&mut noise);
+    fs::write(h.join("random/r.bin"), noise).unwrap();
+    assert!(drives::compress(&h.join("random")).unwrap_err().contains("less than 10%"));
+    assert!(!h.join(".random.diskly-compressing").exists(), "a failed attempt leaves nothing behind");
+    assert!(drives::compress(&h.join("random/r.bin")).is_err(), "only folders");
+}
+
+#[test]
+fn command_line_reads_the_history() {
+    let (_t, h) = home();
+    let data = h.join("data");
+    let c = db::open(&{ fs::create_dir_all(&data).unwrap(); data.join("history.db") }).unwrap();
+    file(&h.join("big/inner/x.bin"), 6_000_000, 1);
+    let mut c = c;
+    db::save_snapshot(&mut c, crate::now(), 10, 100, true, &scan(&h), &[]).unwrap();
+    db::add_reading(&c, crate::now(), 10, 100, None).unwrap();
+    drop(c);
+    let run = |a: &[&str]| crate::cli::run(&h, &data, &a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    assert_eq!(run(&["top", "3"]), 0);
+    assert_eq!(run(&["history", "--json"]), 0);
+    assert_eq!(run(&["help"]), 0);
+    assert_eq!(run(&["status", "--json"]), 0);
+    assert_eq!(run(&["frobnicate"]), 2);
 }
 
 #[test]

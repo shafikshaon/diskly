@@ -34,6 +34,8 @@ extern "C" {
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
     fn CGColorSpaceCreateDeviceGray() -> Ref;
+    fn CGColorSpaceCreateDeviceRGB() -> Ref;
+    fn CGBitmapContextCreateImage(c: Ref) -> Ref;
     fn CGBitmapContextCreate(d: *mut c_void, w: usize, h: usize, bpc: usize, row: usize, cs: Ref, info: u32) -> Ref;
     fn CGContextDrawImage(c: Ref, r: Rect, i: Ref);
     fn CGContextSetInterpolationQuality(c: Ref, q: i32);
@@ -62,8 +64,39 @@ fn decode(path: &Path, max: i32) -> Option<Owned> {
 }
 
 /// A small PNG preview. The original is only read.
-pub fn thumbnail(path: &Path, max: i32) -> Option<Vec<u8>> {
-    let img = decode(path, max)?;
+pub fn thumbnail(path: &Path, max: i32) -> Option<Vec<u8>> { png(&decode(path, max)?) }
+
+/// Bars for the menu bar, drawn in black with transparency so macOS can tint them.
+/// 216 x 36 pixels, shown at 108 x 18 points. The last bar, today, is solid.
+pub fn bars_png(values: &[u64]) -> Option<Vec<u8>> {
+    const W: usize = 216;
+    const H: usize = 36;
+    if values.is_empty() { return None }
+    let (lo, hi) = (*values.iter().min()?, *values.iter().max()?);
+    let mut px = vec![0u8; W * H * 4];
+    let slot = W / 7;
+    for (i, v) in values.iter().rev().take(7).rev().enumerate() {
+        let tall = if hi == lo { H / 2 } else { 6 + ((v - lo) as f64 / (hi - lo) as f64 * (H - 8) as f64) as usize };
+        let alpha = if i + 1 == values.len().min(7) { 255 } else { 120 };
+        let x0 = i * slot + 4;
+        for y in H - tall..H {
+            for x in x0..x0 + slot - 8 {
+                // Rounded top corners.
+                let (dx, dy) = ((x - x0).min(x0 + slot - 9 - x), y - (H - tall));
+                if dy < 3 && dx < 3 && (3 - dx) * (3 - dx) + (3 - dy) * (3 - dy) > 9 { continue }
+                px[(y * W + x) * 4 + 3] = alpha;
+            }
+        }
+    }
+    // SAFETY: `px` is W x H x 4 bytes and outlives the context; results are null-checked and released once.
+    unsafe {
+        let cs = own(CGColorSpaceCreateDeviceRGB())?;
+        let ctx = own(CGBitmapContextCreate(px.as_mut_ptr() as *mut c_void, W, H, 8, W * 4, cs.0, 1))?;
+        png(&own(CGBitmapContextCreateImage(ctx.0))?)
+    }
+}
+
+fn png(img: &Owned) -> Option<Vec<u8>> {
     let png = b"public.png";
     // SAFETY: as in `decode`; the bytes are copied before the data object is released.
     unsafe {

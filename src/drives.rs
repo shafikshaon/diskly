@@ -80,6 +80,25 @@ pub fn same(a: &Path, b: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Makes a compressed copy of a folder next to it with macOS's own file compression, and checks it.
+/// Returns the copy and the space before and after. The caller swaps it in.
+pub fn compress(src: &Path) -> Result<(PathBuf, u64, u64), String> {
+    let m = fs::symlink_metadata(src).map_err(|e| e.to_string())?;
+    if !m.is_dir() { return Err("Only folders are compressed.".into()) }
+    let name = src.file_name().ok_or("That item has no name.")?.to_string_lossy().into_owned();
+    let tmp = src.with_file_name(format!(".{name}.diskly-compressing"));
+    if fs::symlink_metadata(&tmp).is_ok() { return Err(format!("{} already exists. Remove it and try again.", tmp.display())) }
+    let before = disk_size(src);
+    if before + 100_000_000 > free_space(src) { return Err("There isn't enough free space to make the compressed copy.".into()) }
+    // Without --noclone, ditto makes a clone on the same drive and compresses nothing.
+    let ok = Command::new("/usr/bin/ditto").args(["--noclone", "--hfsCompression"]).arg(src).arg(&tmp).status().map(|s| s.success()).unwrap_or(false);
+    let check = if ok { same(src, &tmp) } else { Err("the copy didn't finish".into()) };
+    let after = disk_size(&tmp);
+    let fail = match check { Err(e) => Some(format!("{e}. The original wasn't touched.")), Ok(()) if after * 10 > before * 9 => Some("It would save less than 10%, so nothing was changed.".into()), _ => None };
+    if let Some(e) = fail { let _ = fs::remove_dir_all(&tmp); return Err(e) }
+    Ok((tmp, before, after))
+}
+
 /// Copies `src` into `dest_dir` and checks the copy. The original is left alone; on any problem
 /// the partial copy, which Diskly made itself, is removed.
 pub fn copy_checked(src: &Path, dest_dir: &Path) -> Result<PathBuf, String> {

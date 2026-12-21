@@ -1,4 +1,5 @@
 mod clean;
+mod cli;
 mod db;
 mod drives;
 mod health;
@@ -18,7 +19,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Mutex, RwLock};
 use std::time::Duration;
-use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
+use tauri::menu::{IconMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -80,6 +81,7 @@ fn do_scan(app: &AppHandle, full: bool) -> Res<()> {
         let (total, free) = health::space();
         let caches: Vec<_> = clean::items(&s, &core.home, fda, &[], true).into_iter().filter(clean::is_cache).map(|i| (i.path, i.size)).collect();
         db::save_snapshot(&mut core.db.lock().unwrap(), now(), total - free, total, fda, &s, &caches).map_err(err)?;
+        folder_alerts(&core, &s);
         *core.scan.write().unwrap() = Some(s);
         Ok(())
     })();
@@ -136,12 +138,9 @@ fn take_reading(app: &AppHandle) {
 fn week(days: &[db::Day]) -> (String, Vec<String>) {
     let d: Vec<&db::Day> = days.iter().rev().take(7).rev().collect();
     if d.len() < 2 { return ("Last 7 days: history starts today".into(), vec![]) }
-    let (lo, hi) = (d.iter().map(|x| x.used).min().unwrap(), d.iter().map(|x| x.used).max().unwrap());
-    const B: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
-    let spark: String = d.iter().map(|x| B[if hi == lo { 3 } else { ((x.used - lo) * 7 / (hi - lo)) as usize }]).collect();
     let change = d.last().unwrap().used as i64 - d[0].used as i64;
     let label = |s: &str| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").map(|t| t.format("%a %-d %b").to_string()).unwrap_or_else(|_| s.into());
-    (format!("Last {} days  {spark}  {}{}", d.len(), if change < 0 { "−" } else { "+" }, gb(change.unsigned_abs())),
+    (format!("Last {} days: {}{}", d.len(), if change < 0 { "−" } else { "+" }, gb(change.unsigned_abs())),
      d.iter().rev().map(|x| format!("{}    {} used · {} free", label(&x.day), gb(x.used), gb(x.free))).collect())
 }
 
@@ -150,8 +149,12 @@ fn tray_menu(h: &AppHandle, today: &str, days: &[db::Day]) -> tauri::Result<Menu
     let off = |id: &str, t: &str| MenuItem::with_id(h, id, t, false, None::<&str>);
     let each: Vec<MenuItem<tauri::Wry>> = lines.iter().enumerate().map(|(i, l)| off(&format!("day{i}"), l)).collect::<tauri::Result<_>>()?;
     let each: Vec<&dyn tauri::menu::IsMenuItem<tauri::Wry>> = each.iter().map(|m| m as &dyn tauri::menu::IsMenuItem<tauri::Wry>).collect();
-    let week = Submenu::with_id_and_items(h, "week", line, !each.is_empty(), &each)?;
-    Menu::with_items(h, &[&off("today", today)?, &week, &PredefinedMenuItem::separator(h)?,
+    let used: Vec<u64> = days.iter().rev().take(7).rev().map(|d| d.used).collect();
+    // A small bar chart of the week, drawn as a template so macOS colours it for light and dark menus.
+    let chart = IconMenuItem::with_id(h, "chart", &line, true, None, None::<&str>)?;
+    if used.len() >= 2 { if let Some(img) = photo::bars_png(&used).and_then(|p| tauri::image::Image::from_bytes(&p).ok()) { chart.set_icon_templated(Some(img))?; } }
+    let week = Submenu::with_id_and_items(h, "week", "Each day", !each.is_empty(), &each)?;
+    Menu::with_items(h, &[&off("today", today)?, &chart, &week, &PredefinedMenuItem::separator(h)?,
         &MenuItem::with_id(h, "open", "Open Diskly", true, None::<&str>)?,
         &MenuItem::with_id(h, "scan", "Scan now", true, None::<&str>)?,
         &PredefinedMenuItem::separator(h)?,
@@ -167,17 +170,7 @@ fn auto_clean(app: &AppHandle) {
         let (fda, running) = (scan::has_full_disk_access(&core.home), clean::running_apps());
         let items: Vec<_> = core.with_scan(|sc| Ok(clean::items(sc, &core.home, fda, &s.exclude, true))).unwrap_or_default()
             .into_iter().filter(|i| clean::auto_ok(i, &running)).collect();
-        let (mut n, mut freed) = (0, 0);
-        for i in items {
-            let p = Path::new(&i.path);
-            if clean::refusal(p, &core.home, &s.exclude).is_some() { continue }
-            if let Ok((place, ino)) = clean::to_trash(p) {
-                let _ = db::log_cleanup(&core.db.lock().unwrap(), now(), &i.path, i.size, db::AUTO, Some((&place.to_string_lossy(), ino)));
-                if let Some(sc) = core.scan.write().unwrap().as_mut() { sc.forget(&i.path, i.size) }
-                n += 1;
-                freed += i.size;
-            }
-        }
+        let (n, freed) = trash_items(&core, &items, db::AUTO);
         let _ = db::set(&core.db.lock().unwrap(), "auto_cleaned", &now().to_string());
         if n > 0 {
             let _ = mac::notify("Diskly cleaned up", &format!("{} of caches and logs moved to the Trash{}.", gb(freed), if s.auto_erase { ". They're erased in a week" } else { "" }));
@@ -193,6 +186,60 @@ fn auto_clean(app: &AppHandle) {
             if !in_trash || !same { continue }
             let gone = if p.is_dir() && !p.is_symlink() { std::fs::remove_dir_all(p) } else { std::fs::remove_file(p) };
             if gone.is_ok() { let _ = db::mark_erased(&core.db.lock().unwrap(), id); }
+        }
+    }
+}
+
+/// Once a day, runs the user's rules, such as "Downloads older than 60 days go to the Trash".
+fn run_rules(app: &AppHandle) {
+    let core = app.state::<Core>();
+    let today = db::day(now());
+    let s = {
+        let db = core.db.lock().unwrap();
+        if db::get(&db, "rules_run").as_deref() == Some(&today) { return }
+        let _ = db::set(&db, "rules_run", &today);
+        db::settings(&db)
+    };
+    let (mut n, mut freed) = (0, 0);
+    for r in s.rules.iter().filter(|r| r.on) {
+        let (k, b) = trash_items(&core, &clean::rule_matches(r, &core.home, &s.exclude, now()), "Moved to Trash (rule)");
+        n += k;
+        freed += b;
+    }
+    if n > 0 {
+        let _ = mac::notify("Diskly rules", &format!("Moved {n} items ({}) to the Trash.", gb(freed)));
+        let _ = app.emit("scanned", ());
+    }
+}
+
+/// Moves items to the Trash after the guard, and records each one. Returns how many and their size.
+fn trash_items(core: &Core, items: &[clean::Item], action: &str) -> (usize, u64) {
+    let ex = core.exclude();
+    let (mut n, mut freed) = (0, 0);
+    for i in items {
+        let p = Path::new(&i.path);
+        if clean::refusal(p, &core.home, &ex).is_some() { continue }
+        if let Ok((place, ino)) = clean::to_trash(p) {
+            let _ = db::log_cleanup(&core.db.lock().unwrap(), now(), &i.path, i.size, action, Some((&place.to_string_lossy(), ino)));
+            if let Some(sc) = core.scan.write().unwrap().as_mut() { sc.forget(&i.path, i.size) }
+            n += 1;
+            freed += i.size;
+        }
+    }
+    (n, freed)
+}
+
+/// Says once a day when a watched folder has grown past its limit.
+fn folder_alerts(core: &Core, s: &scan::Scan) {
+    let db = core.db.lock().unwrap();
+    let today = db::day(now());
+    for (path, limit) in db::settings(&db).watches {
+        let size = s.size_of(Path::new(&path));
+        let key = format!("watch_told:{path}");
+        if size as f64 > limit * 1e9 && db::get(&db, &key).as_deref() != Some(&today) {
+            let _ = db::set(&db, &key, &today);
+            let name = Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(path.clone());
+            let _ = mac::notify(&format!("{name} is over {limit} GB"), &format!("It now uses {}. Open Diskly to see what's in it.", gb(size)));
         }
     }
 }
@@ -264,6 +311,7 @@ fn background(app: AppHandle) {
         };
         if due { let _ = do_scan(&app, false); }
         auto_clean(&app);
+        run_rules(&app);
         check_for_update(&app);
         std::thread::sleep(Duration::from_secs(60));
     }
@@ -283,6 +331,8 @@ fn progress(c: State<Core>) -> Value {
 fn overview(c: State<Core>) -> Res<Value> {
     let mut v = overview_of(&c.home, &c.db, c.scan.read().unwrap().as_ref())?;
     v["version"] = json!(env!("CARGO_PKG_VERSION"));
+    let free = v["free"].as_u64().unwrap_or(0);
+    v["purgeable"] = json!(mac::important_free(Path::new("/")).map(|i| i.saturating_sub(free)));
     v["update"] = json!(*c.update.lock().unwrap());
     v["drive_scans"] = json!(c.drives.lock().unwrap().keys().collect::<Vec<_>>());
     Ok(v)
@@ -393,7 +443,7 @@ fn projects(c: State<Core>) -> Res<Vec<clean::Project>> { let ex = c.exclude(); 
 
 #[tauri::command(async)]
 fn icloud(c: State<Core>) -> Res<Value> {
-    let roots = ["Library/Mobile Documents", "Desktop", "Documents"].map(|r| c.home.join(r));
+    let roots = ["Library/Mobile Documents", "Library/CloudStorage", "Desktop", "Documents"].map(|r| c.home.join(r));
     let files: Vec<scan::FileInfo> = c.with_scan(|s| Ok(s.files.iter().filter(|f| roots.iter().any(|r| Path::new(&f.path).starts_with(r))).cloned().collect()))?;
     use rayon::prelude::*;
     let ready: Vec<scan::FileInfo> = files.into_par_iter().filter(|f| mac::icloud_ready(Path::new(&f.path))).collect();
@@ -493,6 +543,84 @@ fn print_page(app: AppHandle) -> Res<()> { app.get_webview_window("main").ok_or(
 fn finish_tour(c: State<Core>) -> Res<()> {
     let db = c.db.lock().unwrap();
     db::set(&db, "settings", &json!(db::Settings { toured: true, ..db::settings(&db) }).to_string()).map_err(err)
+}
+
+#[tauri::command(async)]
+fn toolchains(c: State<Core>) -> Res<Vec<clean::Toolchain>> { c.with_scan(|s| Ok(clean::toolchains(s, &c.home))) }
+#[tauri::command(async)]
+fn remove_toolchain(app: AppHandle, c: State<Core>, id: String) -> Res<String> {
+    let t = c.with_scan(|s| Ok(clean::toolchains(s, &c.home)))?.into_iter().find(|t| t.id == id).ok_or("It's no longer installed.")?;
+    let (done, trashed) = clean::remove_toolchain(&t, &c.home, &c.exclude())?;
+    let _ = db::log_cleanup(&c.db.lock().unwrap(), now(), &t.path, t.size, &done, trashed.as_ref().map(|(p, i)| (p.to_str().unwrap_or(""), *i)));
+    if let Some(s) = c.scan.write().unwrap().as_mut() { s.forget(&t.path, t.size) }
+    take_reading(&app);
+    Ok(format!("{} {}: {}", t.tool, t.version, done.to_lowercase()))
+}
+#[tauri::command(async)]
+fn docker_images() -> Res<Vec<clean::Image>> { clean::docker_images() }
+#[tauri::command(async)]
+fn remove_image(app: AppHandle, c: State<Core>, id: String, name: String) -> Res<String> {
+    let before = health::space().1;
+    let r = clean::remove_image(&id)?;
+    let _ = db::log_cleanup(&c.db.lock().unwrap(), now(), &format!("Docker image {name}"), health::space().1.saturating_sub(before), "Deleted by Docker", None);
+    take_reading(&app);
+    Ok(r)
+}
+#[tauri::command(async)]
+fn rule_preview(c: State<Core>, rule: clean::Rule) -> Vec<clean::Item> { clean::rule_matches(&rule, &c.home, &c.exclude(), now()) }
+#[tauri::command(async)]
+fn run_rule(app: AppHandle, c: State<Core>, rule: clean::Rule) -> Res<Value> {
+    let (n, size) = trash_items(&c, &clean::rule_matches(&rule, &c.home, &c.exclude(), now()), "Moved to Trash (rule)");
+    take_reading(&app);
+    Ok(json!({ "moved": n, "size": size }))
+}
+#[tauri::command(async)]
+fn pick_watch(app: AppHandle) -> Res<Option<String>> { mac::pick_folder(&app, "Choose", "Choose a folder.", None) }
+#[tauri::command(async)]
+fn files_of_type(c: State<Core>, kind: String) -> Res<Vec<Value>> {
+    let (exts, ex) = (clean::type_exts(&kind), c.exclude());
+    c.with_scan(|s| Ok(s.files.iter().filter(|f| Path::new(&f.path).extension().is_some_and(|e| exts.contains(&e.to_string_lossy().to_lowercase().as_str()))).take(5000)
+        .map(|f| { let mut v = json!(f); v["blocked"] = json!(clean::refusal(Path::new(&f.path), &c.home, &ex)); v }).collect()))
+}
+/// Compresses folders in place: a checked, compressed copy replaces each one, and the original goes to the Trash.
+#[tauri::command(async)]
+fn compress(app: AppHandle, c: State<Core>, paths: Vec<String>) -> Res<Value> {
+    let ex = c.exclude();
+    let (mut done, mut saved, mut failed) = (0, 0, Vec::new());
+    for p in paths {
+        let path = Path::new(&p);
+        if let Some(why) = clean::refusal(path, &c.home, &ex) { failed.push(why); continue }
+        if p.ends_with(".app") && clean::is_running(path) { failed.push(format!("{p}: quit the app first")); continue }
+        let (tmp, before, after) = match drives::compress(path) { Ok(x) => x, Err(e) => { failed.push(format!("{p}: {e}")); continue } };
+        let (place, ino) = match clean::to_trash(path) { Ok(x) => x, Err(e) => { let _ = std::fs::remove_dir_all(&tmp); failed.push(e); continue } };
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = clean::put_back(&place, ino, path);
+            let _ = std::fs::remove_dir_all(&tmp);
+            failed.push(format!("{p}: {e}"));
+            continue;
+        }
+        let _ = db::log_cleanup(&c.db.lock().unwrap(), now(), &p, before - after, &format!("Compressed from {} to {} (original in Trash)", gb(before), gb(after)), Some((&place.to_string_lossy(), ino)));
+        done += 1;
+        saved += before - after;
+    }
+    let a = app.clone();
+    std::thread::spawn(move || { let _ = do_scan(&a, false); });
+    Ok(json!({ "done": done, "saved": saved, "failed": failed }))
+}
+/// Links ~/.local/bin/diskly to the app, for Terminal and the Shortcuts app.
+#[tauri::command(async)]
+fn install_cli(c: State<Core>) -> Res<String> {
+    let exe = bundle().ok_or("This needs the packaged Diskly.app.")?.join("Contents/MacOS/diskly");
+    let dir = c.home.join(".local/bin");
+    let link = dir.join("diskly");
+    std::fs::create_dir_all(&dir).map_err(err)?;
+    if let Ok(m) = std::fs::symlink_metadata(&link) {
+        let ours = m.file_type().is_symlink() && std::fs::read_link(&link).is_ok_and(|t| t.to_string_lossy().contains("Diskly.app"));
+        if !ours { return Err("~/.local/bin/diskly already exists and isn't Diskly's, so it was left alone.".into()) }
+        std::fs::remove_file(&link).map_err(err)?;
+    }
+    std::os::unix::fs::symlink(&exe, &link).map_err(err)?;
+    Ok(link.to_string_lossy().into_owned())
 }
 
 #[tauri::command(async)]
@@ -655,6 +783,8 @@ fn show(app: &AppHandle) {
 fn main() {
     let home = PathBuf::from(std::env::var("HOME").expect("HOME is set"));
     let dir = data_dir(&home);
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| cli::COMMANDS.contains(&a.as_str()) || !a.starts_with('-')) { std::process::exit(cli::run(&home, &dir, &args)) }
     std::fs::create_dir_all(&dir).expect("create data folder");
     // One copy at a time, so two don't write to the same history.
     let lock = std::fs::File::create(dir.join("lock")).expect("create lock file");
@@ -667,7 +797,7 @@ fn main() {
             let menu = tray_menu(h, "Today: …", &db::days(&conn).unwrap_or_default())?;
             TrayIconBuilder::with_id("main").icon_templated(tauri::include_image!("icons/tray.png")).menu(&menu)
                 .on_menu_event(|app, e| match e.id.as_ref() {
-                    "open" => show(app),
+                    "open" | "chart" => show(app),
                     "scan" => { let a = app.clone(); std::thread::spawn(move || { let _ = do_scan(&a, false); }); }
                     "hide" => { let a = app.clone(); std::thread::spawn(move || hide_from_menu_bar(&a)); }
                     "quit" => app.exit(0),
@@ -685,7 +815,8 @@ fn main() {
         .on_window_event(|w, e| if let tauri::WindowEvent::CloseRequested { api, .. } = e { api.prevent_close(); let _ = w.hide(); })
         .invoke_handler(tauri::generate_handler![scan_now, progress, overview, changes, folder, large_files, cleanable, tools, run_tool,
             duplicates, similar_photos, apps, app_icon, leftovers, move_to_trash, empty_trash, ssd_health, cleanups, get_settings, save_settings, cache_growth, docker_volumes, thumbnail, put_back, pick_folder, test_notification, reveal, open_privacy,
-            pick_destination, projects, icloud, evict, drives, scan_drive, move_to_drive, quick_look, save_file, print_page, finish_tour, check_update, install_update, open_release])
+            pick_destination, projects, icloud, evict, drives, scan_drive, move_to_drive, quick_look, save_file, print_page, finish_tour, check_update, install_update, open_release,
+            toolchains, remove_toolchain, docker_images, remove_image, rule_preview, run_rule, pick_watch, files_of_type, compress, install_cli])
         .build(tauri::generate_context!())
         .expect("start Diskly")
         .run(|app, e| if let tauri::RunEvent::Reopen { .. } = e { show(app) });
